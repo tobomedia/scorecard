@@ -249,7 +249,11 @@ function breakdown(m, side) {
     if (!evs.length) continue;
     const made = evs.filter((e) => e.made).length;
     const attempted = followUps.has(st.id) || made !== evs.length;
-    lines.push(`${st.name}: ${attempted ? `${made}/${evs.length}` : made}`);
+    // who scored: "#9 Jones 2, #12"
+    const by = {};
+    for (const e of evs) if (e.made && e.player) { const k = fmtPlayer(e); by[k] = (by[k] || 0) + 1; }
+    const who = Object.entries(by).map(([k, n]) => (n > 1 ? `${k} ${n}` : k)).join(', ');
+    lines.push(`${st.name}: ${attempted ? `${made}/${evs.length}` : made}${who ? ` (${who})` : ''}`);
   }
   return lines;
 }
@@ -320,6 +324,8 @@ const views = {
   sport: viewSport,
   view: viewShared,
   card: viewGolfCard,
+  squad: viewSquad,
+  stats: viewStats,
   course: viewCourse,
   help: viewHelp,
   watch: viewWatch,
@@ -388,6 +394,7 @@ function viewNew() {
         <label>Periods<input name="pcount" type="number" inputmode="numeric" min="1" max="8" value="${sel ? sel.periods.count : 2}" required></label>
         <label>Minutes each<input name="pminutes" type="number" inputmode="numeric" min="1" max="120" value="${sel ? sel.periods.minutes : 40}" required></label>
       </div>
+      <label class="check"><input type="checkbox" name="track" ${store.get('lastTrack', false) ? 'checked' : ''}> Track scorers (ask for shirt numbers)</label>
       </fieldset>
       <button class="btn-primary btn-big" type="submit">${golf ? 'Start round' : 'Start match'}</button>
     </form>`;
@@ -418,8 +425,11 @@ viewNew.after = () => {
     const away = fd.get('away').trim();
     rememberTeams([home, away]);
     store.set('lastSport', sport.id);
+    const trackScorers = fd.get('track') === 'on';
+    store.set('lastTrack', trackScorers);
     store.set('live', {
       id: uid(),
+      trackScorers,
       sport: clone(sport), // snapshot so later settings edits don't change this match
       home, away,
       startedAt: Date.now(),
@@ -546,8 +556,10 @@ async function addScore(side, typeId) {
   const st = typeById(m, typeId);
   const minute = matchMinute(m);
   const period = m.period;
-  updateLive((m) => m.events.push({ id: uid(), team: side, scoreTypeId: st.id, minute, period, made: true, createdAt: Date.now() }));
+  const evId = uid();
+  updateLive((m) => m.events.push({ id: evId, team: side, scoreTypeId: st.id, minute, period, made: true, createdAt: Date.now() }));
   if (navigator.vibrate) navigator.vibrate(30);
+  if (m.trackScorers) await setScorer(evId, side, `${st.name} – ${teamName(m, side)}`);
   const fu = st.followUpId && typeById(m, st.followUpId);
   if (!fu) return toast(`${st.name} – ${teamName(m, side)}`);
   openModal(`
@@ -556,12 +568,64 @@ async function addScore(side, typeId) {
     <div class="prompt-actions">
       <button class="btn-grey" data-modal="missed">Missed</button>
       <button class="btn-primary" data-modal="made">Made +${fu.points}</button>
-    </div>`, (res) => {
+    </div>`, async (res) => {
     const made = res === 'made';
-    updateLive((m) => m.events.push({ id: uid(), team: side, scoreTypeId: fu.id, minute, period, made, createdAt: Date.now() }));
+    const fuId = uid();
+    updateLive((m) => m.events.push({ id: fuId, team: side, scoreTypeId: fu.id, minute, period, made, createdAt: Date.now() }));
+    if (made && getLive()?.trackScorers) await setScorer(fuId, side, `${fu.name} – who kicked it?`);
     toast(`${fu.name} ${made ? 'made' : 'missed'}`);
   });
 }
+
+/* ---------- scorers (player numbers) and squads ----------
+   With "Track scorers" on, each score asks for a shirt number. Events get player (number) and
+   pname (the squad name at the time, so shared links and other phones show it too).
+   Squads: { [team name, lower case]: { name, players: { [number]: name } } }. */
+const getSquads = () => store.get('squads', {});
+const squadFor = (team) => getSquads()[String(team || '').trim().toLowerCase()] || null;
+const squadName = (team, num) => (num ? squadFor(team)?.players?.[num] || '' : '');
+const fmtPlayer = (e) => (e && e.player ? `#${e.player}${e.pname ? ` ${e.pname}` : ''}` : '');
+const scorersOn = (m) => !!m && !isGolf(m) && !isCricket(m);
+
+async function setScorer(evId, side, title) {
+  const m = getLive();
+  const pick = await askPlayer(teamName(m, side), title);
+  if (!pick) return;
+  updateLive((x) => {
+    const e = x.events.find((ev) => ev.id === evId);
+    if (e) { e.player = pick.num; e.pname = pick.name || undefined; }
+  });
+}
+
+/* number pad: resolves { num, name } or null (Skip / tap outside) */
+let npValue = '';
+function askPlayer(team, title) {
+  npValue = '';
+  const squad = squadFor(team);
+  const chips = squad ? Object.entries(squad.players).sort((a, b) => a[0] - b[0])
+    .map(([n, name]) => `<button class="np-chip" data-modal="n:${n}">#${n} ${esc(name)}</button>`).join('') : '';
+  return new Promise((resolve) => {
+    openModal(`
+      <h2 class="np-title">${esc(title)}</h2>
+      <p class="muted">Shirt number for ${esc(team)}</p>
+      ${chips ? `<div class="np-chips">${chips}</div>` : ''}
+      <div class="np-display" id="np-display">–</div>
+      <div class="np-grid">
+        ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => `<button data-action="np-digit" data-d="${d}">${d}</button>`).join('')}
+        <button data-action="np-back" aria-label="Delete">⌫</button>
+        <button data-action="np-digit" data-d="0">0</button>
+        <button class="btn-primary" data-modal="ok">OK</button>
+      </div>
+      <button class="btn-ghost btn-block" data-modal="skip">Skip</button>`, (res) => {
+      let num = 0;
+      if (typeof res === 'string' && res.startsWith('n:')) num = Number(res.slice(2));
+      else if (res === 'ok') num = Number(npValue);
+      if (!num) return resolve(null);
+      resolve({ num, name: squadName(team, num) });
+    });
+  });
+}
+function npUpdate() { const d = $('#np-display'); if (d) d.textContent = npValue || '–'; }
 
 function viewLog(ref) {
   const m = getMatch(ref);
@@ -590,7 +654,7 @@ function eventRow(m, e, ref) {
       : `<li class="list-item marker ${e.marker}">${inner}</li>`;
   }
   const st = typeById(m, e.scoreTypeId);
-  const label = `${esc(st ? st.name : 'Unknown')}${e.made ? '' : ' (missed)'}`;
+  const label = `${esc(st ? st.name : 'Unknown')}${e.made ? '' : ' (missed)'}${e.player ? ` <span class="scorer">${esc(fmtPlayer(e))}</span>` : ''}`;
   const inner = `
     <span class="min">${fmtMinute(m, e)}</span>
     <span class="dot ${e.team}"></span>
@@ -626,6 +690,7 @@ function eventForm(ref, e) {
           <option value="1" ${e.made ? 'selected' : ''}>Made</option>
           <option value="0" ${e.made ? '' : 'selected'}>Missed</option>
         </select></label>
+        ${m.trackScorers || e.player ? `<label>Player #<input name="player" type="number" inputmode="numeric" min="1" max="99" value="${e.player || ''}" placeholder="–"></label>` : ''}
       </div>
       <div class="row">
         ${isNew ? '<button type="button" data-modal="cancel">Cancel</button>' : '<button type="button" class="btn-danger" data-modal="delete">Delete</button>'}
@@ -651,7 +716,14 @@ function eventForm(ref, e) {
     const fd = new FormData(f);
     const minute = Math.max(1, parseInt(fd.get('minute'), 10) || 1);
     const period = parseInt(fd.get('period'), 10) || 1;
-    closeModal({ team: fd.get('team'), scoreTypeId: fd.get('type'), minute, period, made: fd.get('made') === '1' });
+    const out = { team: fd.get('team'), scoreTypeId: fd.get('type'), minute, period, made: fd.get('made') === '1' };
+    if (fd.has('player')) {
+      const num = Math.min(99, Math.max(0, parseInt(fd.get('player'), 10) || 0));
+      out.player = num || undefined;
+      // keep the saved name if the number didn't change (it may come from someone else's squad)
+      out.pname = num ? (num === e.player && e.pname ? e.pname : squadName(teamName(m, out.team), num) || undefined) : undefined;
+    }
+    closeModal(out);
   });
 }
 
@@ -659,7 +731,10 @@ function viewHistory() {
   const h = getHistory();
   return `
     <div class="topbar"><button class="btn-ghost btn-small" data-go="">‹ Back</button><h2>History</h2></div>
-    <button data-action="open-link">Open a shared link</button>
+    <div class="row">
+      <button data-go="stats">Top scorers</button>
+      <button data-action="open-link">Open a shared link</button>
+    </div>
     ${h.length ? `<ul class="list">${h.map((m) => {
       if (isGolf(m)) return golfHistoryRow(m);
       if (isCricket(m)) return cricketHistoryRow(m);
@@ -733,6 +808,7 @@ function editMatchForm(ref) {
       </div>
       <p class="muted form-hint">Changing the minutes moves event times in later periods to match.</p>
       <label>Date &amp; kick-off<input name="date" type="datetime-local" value="${toLocalInput(m.startedAt)}" required></label>
+      <label class="check"><input type="checkbox" name="track" ${m.trackScorers ? 'checked' : ''}> Track scorers (ask for shirt numbers)</label>
       <div class="row">
         <button type="button" data-modal="cancel">Cancel</button>
         <button type="submit" class="btn-primary">Save</button>
@@ -742,6 +818,7 @@ function editMatchForm(ref) {
     const m2 = getMatch(ref);
     m2.home = res.home;
     m2.away = res.away;
+    m2.trackScorers = res.trackScorers;
     const shift = res.startedAt - m2.startedAt;
     m2.startedAt = res.startedAt;
     if (m2.endedAt) m2.endedAt += shift;
@@ -763,6 +840,7 @@ function editMatchForm(ref) {
       away: f.elements.away.value.trim(),
       periods: { count: Math.min(8, count), minutes: Math.min(120, Math.max(1, parseInt(f.elements.pminutes.value, 10) || m.periods.minutes)) },
       startedAt: Number.isFinite(when) ? when : m.startedAt,
+      trackScorers: f.elements.track.checked,
     });
   });
 }
@@ -800,7 +878,9 @@ function packMatch(m) {
     p: [m.periods.count, m.periods.minutes],
     e: sortedEvents(m).map((e) => e.marker
       ? [e.marker === 'timeup' ? 't' : 'w', e.period || 1, e.minute]
-      : [e.team === 'home' ? 0 : 1, types.findIndex((t) => t.id === e.scoreTypeId), e.period || 1, e.minute, e.made ? 1 : 0]),
+      : [e.team === 'home' ? 0 : 1, types.findIndex((t) => t.id === e.scoreTypeId), e.period || 1, e.minute, e.made ? 1 : 0,
+        ...(e.player ? [e.player, ...(e.pname ? [e.pname] : [])] : [])]),
+    ...(m.trackScorers ? { ts: 1 } : {}),
   };
 }
 function unpackMatch(o) {
@@ -810,10 +890,12 @@ function unpackMatch(o) {
   const types = o.s.t.map(([id, name, points, fu, hidden]) => ({ id: String(id), name: String(name), points: Number(points) || 0, followUpId: fu ? String(fu) : null, hidden: !!hidden }));
   const events = o.e.map((x, i) => (typeof x[0] === 'string'
     ? { id: 'e' + i, marker: x[0] === 't' ? 'timeup' : 'whistle', period: x[1], minute: x[2], team: null, made: false, createdAt: i }
-    : { id: 'e' + i, team: x[0] ? 'away' : 'home', scoreTypeId: (types[x[1]] || {}).id, period: x[2], minute: x[3], made: !!x[4], createdAt: i }));
+    : { id: 'e' + i, team: x[0] ? 'away' : 'home', scoreTypeId: (types[x[1]] || {}).id, period: x[2], minute: x[3], made: !!x[4], createdAt: i,
+        ...(x[5] ? { player: Number(x[5]), ...(x[6] ? { pname: String(x[6]) } : {}) } : {}) }));
   return normaliseMatch({
     id: String(o.id), home: String(o.h || ''), away: String(o.a || ''), startedAt: Number(o.d), endedAt: Number(o.d) + Number(o.pl || 0),
     sport: { id: 'shared', name: String(o.s.n), scoreTypes: types, periods: { count: o.p[0], minutes: o.p[1] } },
+    trackScorers: !!o.ts,
     periods: { count: o.p[0], minutes: o.p[1] }, period: o.p[0], inBreak: true, playedMs: Number(o.pl) || 0,
     clock: { elapsedMs: 0, runningSince: null }, events,
   });
@@ -1163,7 +1245,7 @@ function viewWatch(id) {
    iPhone keeps a home-screen app's data separate from Safari, and links always open in Safari.
    So data has to come in from inside the app: a backup file, or a pasted link. */
 function buildBackup() {
-  return { app: 'scorecard', v: 1, exportedAt: Date.now(), history: getHistory(), sports: getSports(), teams: getTeams(), courses: getCourses() };
+  return { app: 'scorecard', v: 1, exportedAt: Date.now(), history: getHistory(), sports: getSports(), teams: getTeams(), courses: getCourses(), squads: getSquads() };
 }
 
 async function saveBackup() {
@@ -1203,6 +1285,14 @@ async function restoreBackup(file) {
   if (newSports.length) store.set('sports', sports.concat(newSports));
   rememberTeams(newTeams);
   if (newCourses.length) store.set('courses', getCourses().concat(newCourses));
+  if (data.squads && typeof data.squads === 'object') { // add squads (and players) we don't have yet
+    const sq = getSquads();
+    for (const [k, v] of Object.entries(data.squads)) {
+      if (!v || typeof v.players !== 'object') continue;
+      sq[k] = sq[k] ? { ...sq[k], players: { ...v.players, ...sq[k].players } } : v;
+    }
+    store.set('squads', sq);
+  }
   toast(`Restored ${newMatches.length} match${newMatches.length === 1 ? '' : 'es'}`);
   render();
 }
@@ -1232,6 +1322,116 @@ function openLinkForm() {
     if (!r) return toast("That doesn't look like a Scorecard link");
     closeModal({ route: r });
   });
+}
+
+/* ---------- squad editor (#/squad/<team>) ---------- */
+let squadDraft = null;
+function viewSquad(enc) {
+  const team = decodeURIComponent(enc || '');
+  if (!squadDraft || squadDraft.team !== team) {
+    const sq = squadFor(team);
+    const rows = sq ? Object.entries(sq.players).sort((a, b) => a[0] - b[0]).map(([n, name]) => ({ n, name })) : [];
+    squadDraft = { team, rows: rows.length ? rows : [{ n: '', name: '' }] };
+  }
+  return `
+    <div class="topbar"><button class="btn-ghost btn-small" data-action="cancel-squad">‹ Cancel</button><h2>Squad</h2></div>
+    <p class="tag">${esc(team)}: shirt numbers and names. Scorers then show as e.g. “#9 Jones”.</p>
+    <form id="squad-form" class="stack">
+      ${squadDraft.rows.map((r, i) => `
+        <div class="row squad-row" data-i="${i}">
+          <input name="n" type="number" inputmode="numeric" min="1" max="99" value="${esc(r.n)}" placeholder="#" aria-label="Number">
+          <input name="name" value="${esc(r.name)}" placeholder="Name" maxlength="30" aria-label="Name">
+          <button type="button" class="btn-small btn-ghost" data-action="squad-remove" data-i="${i}" aria-label="Remove">✕</button>
+        </div>`).join('')}
+      <button type="button" data-action="squad-add">+ Add player</button>
+      <button type="submit" class="btn-primary btn-big">Save squad</button>
+    </form>`;
+}
+function readSquadForm() {
+  const f = $('#squad-form');
+  if (!f || !squadDraft) return;
+  squadDraft.rows = [...f.querySelectorAll('.squad-row')].map((r) => ({ n: r.querySelector('[name=n]').value, name: r.querySelector('[name=name]').value }));
+}
+viewSquad.after = () => {
+  $('#squad-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    readSquadForm();
+    const players = {};
+    for (const r of squadDraft.rows) {
+      const n = parseInt(r.n, 10);
+      if (n >= 1 && n <= 99 && r.name.trim()) players[n] = r.name.trim();
+    }
+    const all = getSquads();
+    const key = squadDraft.team.trim().toLowerCase();
+    if (Object.keys(players).length) all[key] = { name: squadDraft.team, players }; else delete all[key];
+    store.set('squads', all);
+    squadDraft = null;
+    toast('Squad saved');
+    go('settings');
+  });
+};
+
+/* ---------- Top scorers (#/stats): season totals per team from saved matches ---------- */
+let statsSel = { team: null, sport: null };
+function scorerTeams() {
+  const teams = {};
+  for (const m of getHistory()) {
+    if (!scorersOn(m)) continue;
+    for (const e of m.events) {
+      if (!e.player || !e.made || isMarker(e)) continue;
+      const t = teamName(m, e.team);
+      const k = t.toLowerCase();
+      teams[k] = teams[k] || { name: t, sports: {} };
+      teams[k].sports[m.sport.name] = (teams[k].sports[m.sport.name] || 0) + 1;
+    }
+  }
+  return teams;
+}
+function viewStats() {
+  const teams = scorerTeams();
+  const keys = Object.keys(teams).sort();
+  const head = `<div class="topbar"><button class="btn-ghost btn-small" data-go="history">‹ History</button><h2>Top scorers</h2></div>`;
+  if (!keys.length) {
+    return `${head}<p class="empty">No scorers yet. Turn on <b>Track scorers</b> when you start a match, and finished matches add up here.</p>`;
+  }
+  const tk = keys.includes(statsSel.team) ? statsSel.team : keys[0];
+  const sports = Object.keys(teams[tk].sports);
+  const sp = sports.includes(statsSel.sport) ? statsSel.sport : sports.sort((a, b) => teams[tk].sports[b] - teams[tk].sports[a])[0];
+  statsSel = { team: tk, sport: sp };
+  // add up made scores with a player number, for this team in this sport
+  const rows = {};
+  const typeNames = [];
+  let games = 0;
+  for (const m of getHistory()) {
+    if (!scorersOn(m) || m.sport.name !== sp) continue;
+    const side = teamName(m, 'home').toLowerCase() === tk ? 'home' : teamName(m, 'away').toLowerCase() === tk ? 'away' : null;
+    if (!side) continue;
+    games += 1;
+    for (const e of m.events) {
+      if (isMarker(e) || !e.made || e.team !== side || !e.player) continue;
+      const st = typeById(m, e.scoreTypeId);
+      if (!st) continue;
+      if (!typeNames.includes(st.name)) typeNames.push(st.name);
+      const r = rows[e.player] = rows[e.player] || { num: e.player, name: '', pts: 0, by: {} };
+      r.name = e.pname || squadName(teams[tk].name, e.player) || r.name;
+      r.pts += st.points;
+      r.by[st.name] = (r.by[st.name] || 0) + 1;
+    }
+  }
+  const list = Object.values(rows).sort((a, b) => b.pts - a.pts || a.num - b.num);
+  const teamOpts = keys.map((k) => `<option value="${esc(k)}" ${k === tk ? 'selected' : ''}>${esc(teams[k].name)}</option>`).join('');
+  const sportOpts = sports.map((x) => `<option ${x === sp ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  return `${head}
+    <div class="row">
+      <label>Team<select class="stats-team">${teamOpts}</select></label>
+      ${sports.length > 1 ? `<label>Sport<select class="stats-sport">${sportOpts}</select></label>` : ''}
+    </div>
+    <p class="tag">${esc(sp)} · ${games} match${games === 1 ? '' : 'es'} in History</p>
+    <div class="golf-card-wrap"><table class="stats-table">
+      <thead><tr><th class="name">Player</th>${typeNames.map((t) => `<th>${esc(t)}</th>`).join('')}<th>Pts</th></tr></thead>
+      <tbody>${list.map((r, i) => `<tr class="${i === 0 ? 'top' : ''}"><th class="name">#${r.num}${r.name ? ` ${esc(r.name)}` : ''}</th>${typeNames.map((t) => `<td>${r.by[t] || ''}</td>`).join('')}<td class="pts">${r.pts}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <p class="muted form-hint">Counts scores with a shirt number in finished matches. Set names in <b>Settings → Squad</b>.</p>`;
 }
 
 /* ---------- golf ----------
@@ -1956,6 +2156,14 @@ const HELP = {
       'Tap a team’s button when they score. After a <b>try</b> you are asked whether the <b>conversion</b> was made or missed.',
       'Use <b>Pause</b> for stoppages. Pausing asks you to confirm so a stray tap can’t stop the clock.',
     ] },
+    { id: 'scorers', title: 'Who scored (shirt numbers)', body: [
+      'Turn on <b>Track scorers</b> when you start a match (or later in <b>Edit</b>). Each score then shows a number pad: tap the shirt number and <b>OK</b>, or <b>Skip</b> if you didn’t see.',
+      'After a try, tapping <b>Made</b> for the conversion asks who kicked it, since it’s often a different player.',
+      'Save a <b>Squad</b> for a team in <b>Settings → Saved teams & players</b> (number and name). Then you can tap a name instead of typing, and scores read e.g. <b>Try #9 Jones</b>. Numbers work fine without a squad, e.g. for the opposition.',
+      'Scorers show in the log, the breakdown and shared or live links. Fix a number by tapping the entry in the <b>Log</b>.',
+      '<b>History → Top scorers</b> adds up each player’s tries, goals and points across your finished matches, per team and sport.',
+      'Works for rugby, football, netball, hockey and other team sports, but not cricket or golf.',
+    ] },
     { id: 'halves', title: 'Half time and full time', body: [
       'When a half’s time is up, the screen flashes red, a <b>HALF TIME</b> banner shows, and the phone beeps (and vibrates on Android). The clock keeps counting added time, e.g. 40:00 +2:10. If 10 more minutes pass, it reminds you again.',
       'When the ref blows, tap the big red <b>Half time</b> button. Then tap <b>Start 2nd half</b> at the restart. The 2nd half always starts at the right time (e.g. 40:00) even if you paused late.',
@@ -2025,6 +2233,8 @@ const HELP = {
     { q: 'Golf: why did a player get par on a hole I didn’t touch?', a: 'When you move to the next hole, any score you didn’t change is saved as par, the grey number shown. Fix it on the <b>Card</b> by tapping that hole.' },
     { q: 'Cricket: a batter was run out after taking runs.', a: 'Tap <b>Wicket</b>, then the number of <b>runs completed</b> before the run out (e.g. 1). Those runs and the wicket count as one ball. For a normal wicket, tap 0.' },
     { q: 'Cricket: what is a run out?', a: 'Batters score by running between the two ends. If a fielder breaks the stumps while a batter is still short of the end, that batter is <b>run out</b>. Any runs they finished before that still count.' },
+    { q: 'I missed who scored. What now?', a: 'Tap <b>Skip</b> on the number pad. Add the number later by tapping that score in the <b>Log</b>.' },
+    { q: 'Why is a player missing from Top scorers?', a: 'Top scorers only counts scores with a shirt number, in finished matches in History. Check the match had <b>Track scorers</b> on, and add any missing numbers in the <b>Log</b>.' },
     { q: 'Can two people score the same match?', a: 'Not yet. Only the phone that tapped <b>Go live</b> can update a live match.' },
     { q: 'How do I get the latest version?', a: 'When an update is ready, a green <b>New version available</b> bar appears. Tap it. The version number is at the bottom of every screen.' },
     { q: 'Is my data private?', a: 'Matches stay on your phone. A shared result link carries that match inside the link itself. Live matches pass through our live-score server and are deleted 30 days after the last update. There are no accounts or tracking.' },
@@ -2129,7 +2339,7 @@ function viewSettings() {
     <p class="muted" style="font-size:.95rem">The clock always flashes, and Android phones also vibrate.</p>
     <h3>Saved teams &amp; players</h3>
     ${teams.length ? `<ul class="list">${teams.map((t, i) => `
-      <li class="list-item"><span class="grow">${esc(t)}</span><button class="btn-small btn-ghost" data-action="delete-team" data-i="${i}" aria-label="Delete ${esc(t)}">✕</button></li>`).join('')}</ul>`
+      <li class="list-item"><span class="grow">${esc(t)}${squadFor(t) ? `<br><span class="tag">Squad: ${Object.keys(squadFor(t).players).length} players</span>` : ''}</span><button class="btn-small btn-ghost" data-go="squad/${encodeURIComponent(t)}">Squad</button><button class="btn-small btn-ghost" data-action="delete-team" data-i="${i}" aria-label="Delete ${esc(t)}">✕</button></li>`).join('')}</ul>`
       : '<p class="muted">Team and player names you type when starting a match are saved here.</p>'}
     <h3>Backup &amp; restore</h3>
     <p class="muted" style="font-size:.95rem">Saves your matches, sports and teams to a file, e.g. before removing the app from your home screen. Restore adds them back; nothing already here is deleted.</p>
@@ -2484,6 +2694,11 @@ const actions = {
   },
   async 'cr-finish'() { await finishCricket(false); },
   async 'cr-end'() { await finishCricket(true); },
+  'squad-add'() { readSquadForm(); squadDraft.rows.push({ n: '', name: '' }); render(); },
+  'squad-remove'(el) { readSquadForm(); squadDraft.rows.splice(Number(el.dataset.i), 1); if (!squadDraft.rows.length) squadDraft.rows.push({ n: '', name: '' }); render(); },
+  'cancel-squad'() { squadDraft = null; go('settings'); },
+  'np-digit'(el) { if (npValue.length < 2 && !(npValue === '' && el.dataset.d === '0')) npValue += el.dataset.d; npUpdate(); },
+  'np-back'() { npValue = npValue.slice(0, -1); npUpdate(); },
   'golf-add-player'() { addPlayerInput(); },
   'golf-step'(el) {
     updateLive((m) => {
@@ -2591,6 +2806,8 @@ const actions = {
 };
 
 document.addEventListener('change', (e) => {
+  if (e.target.matches('.stats-team')) { statsSel.team = e.target.value; statsSel.sport = null; render(); return; }
+  if (e.target.matches('.stats-sport')) { statsSel.sport = e.target.value; render(); return; }
   if (e.target.matches('.golf-jump')) {
     const to = Number(e.target.value);
     updateLive((m) => { commitHole(m); m.hole = to; });

@@ -70,6 +70,7 @@ const HELP_TERMS = [
   'follow-up', 'Rugby League', 'Rugby Sevens', 'Penalty try', 'Netball', 'Cricket', 'Wide', 'No-ball', 'Bye',
   'Start 2nd innings', 'runs completed', 'run out', 'Finish match', 'Golf courses', 'Quick round', 'Card', 'Edit round', 'full screen',
   'New version available', 'Low Power Mode',
+  'Track scorers', 'Squad', 'Top scorers', 'Skip',
 ];
 {
   const src = read('app.js').toString();

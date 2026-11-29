@@ -735,3 +735,23 @@ dialog:focus { outline: none; }
 .cr-key.extra { white-space: nowrap; font-size: 1.05rem; padding: 0 2px; }
 
 .cr-pick.four { grid-template-columns: repeat(4, 1fr); }
+
+/* ---------- Scorers: number pad, squads, top scorers ---------- */
+.scorer { color: var(--lime); font-weight: 700; margin-left: 6px; }
+.np-title { font-size: 1.5rem; }
+.np-display { text-align: center; font-size: 3rem; font-weight: 700; font-variant-numeric: tabular-nums; margin: 4px 0; min-height: 1.2em; }
+.np-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+.np-grid button { min-height: 58px; font-size: 1.7rem; }
+.np-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; max-height: 120px; overflow-y: auto; }
+.np-chip { min-height: 40px; font-size: .95rem; padding: 0 8px; border-width: 8px; border-image-width: 8px; }
+.squad-row { gap: 8px; }
+.squad-row input[name=n] { max-width: 80px; flex: none; }
+.squad-row button { flex: none; }
+.stats-table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.stats-table th, .stats-table td { padding: 8px 6px; text-align: center; border-bottom: 1px solid #2c3647; }
+.stats-table thead th { color: var(--muted); font-size: .9rem; }
+.stats-table th.name { text-align: left; position: sticky; left: -16px; background: var(--bg); white-space: nowrap; }
+.stats-table .pts { font-weight: 700; color: var(--lime); }
+.stats-table tr.top th.name { color: var(--lime); }
+.np-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.np-grid button { min-width: 0; padding: 0; border-width: 10px; border-image-width: 10px; }

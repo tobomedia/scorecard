@@ -198,6 +198,15 @@ When you watch a match you lose track of the score breakdown, who scored when an
 - **End** finishes early, e.g. for rain.
 - History shows over by over for both innings. Share result and backup work as for other sports. Go live gives viewers FOUR! / SIX! / WICKET! flashes.
 
+### 6.7h Scorers (shirt numbers) and squads
+
+- **Track scorers** switch on New match and in Edit match, off by default and remembered for next time. It's for team sports only (not cricket or golf).
+- **When it's on:** each score shows a number pad (1–99, ⌫, **OK**, **Skip**), plus the team's squad as quick-pick names if one is saved. A **Made** conversion asks for the kicker.
+- **Events store** `player` (number) and `pname` (the squad name at the time). Both are shown in the log ("Try #9 Jones"), the breakdown ("Try: 3 (#9 Jones 2, #12)"), shared links and live links. They can be edited in the log.
+- **Squads** (Settings → Saved teams & players → **Squad**): number = name for each team. They're included in backup/restore.
+- **Top scorers** (History): for each team and sport, adds up each player's made scores and points across finished matches.
+- **Pro later** (see `docs/PRO-PLAN.md`): Track scorers and Top scorers will become Pro features.
+
 ### 6.8 History
 
 - A list of finished matches: date, sport, teams, final score.
