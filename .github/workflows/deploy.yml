@@ -71,5 +71,19 @@ jobs:
         with:
           path: _site
 
-      - id: deployment
+      # GitHub's Pages API occasionally fails ("Fetching artifact metadata failed"); retry once.
+      - id: deploy1
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+
+      - name: Wait before retrying deploy
+        if: steps.deploy1.outcome == 'failure'
+        run: sleep 30
+
+      - id: deploy2
+        if: steps.deploy1.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
+      - id: deployment
+        name: Deployed URL
+        run: echo "page_url=${{ steps.deploy2.outputs.page_url || steps.deploy1.outputs.page_url }}" >> "$GITHUB_OUTPUT"
