@@ -325,6 +325,7 @@ const views = {
   view: viewShared,
   card: viewGolfCard,
   squad: viewSquad,
+  admin: viewAdmin,
   stats: viewStats,
   course: viewCourse,
   help: viewHelp,
@@ -445,6 +446,7 @@ viewNew.after = () => {
       clock: { elapsedMs: 0, runningSince: null },
       events: [],
     });
+    track('match_start', { sport: sport.name });
     enterFullscreen();
     go('live');
     kickOffPrompt();
@@ -754,6 +756,7 @@ function viewMatch(id) {
   return `
     <div class="topbar"><button class="btn-ghost btn-small" data-go="history">‹ History</button><span class="tag">${esc(m.sport.name)}</span></div>
     ${matchSummary(m)}
+    ${m.livePeak ? `<p class="tag">Live audience: up to ${m.livePeak} watching</p>` : ''}
     <div class="row">
       <button class="btn-primary" data-action="share-match" data-id="${esc(m.id)}">Share result</button>
       <button data-action="copy-match-link" data-id="${esc(m.id)}">Copy link</button>
@@ -949,6 +952,7 @@ async function shareMatch(m) {
   const url = shareUrl(await encodeMatch(m));
   const when = new Date(m.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
   const text = isGolf(m) || isCricket(m) ? `${title}, ${when}` : `${title} · ${m.sport.name}, ${when}`;
+  track('share', { sport: m.sport.name });
   await shareOrCopy(title, text, url);
 }
 
@@ -978,6 +982,28 @@ function viewShared(code) {
     <button class="btn-ghost" data-go="">Open Scorecard</button>`;
 }
 
+/* ---------- anonymous usage stats ----------
+   Small anonymous events to our own server (see live/): no cookies, no IDs, no IP stored.
+   Settings -> "Share anonymous usage stats" turns it off. Help & FAQ list exactly what's sent. */
+const statsOn = () => store.get('stats', true) !== false;
+const deviceType = () => (isIOS() ? 'iphone' : /Android/i.test(navigator.userAgent) ? 'android' : 'desktop');
+let errorsSent = 0;
+function track(e, extra = {}) {
+  if (!LIVE_API || !statsOn()) return;
+  try {
+    fetch(`${LIVE_API}/e`, {
+      method: 'POST', keepalive: true, headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ e, v: APP_VERSION, d: deviceType(), i: isStandalone(), ...extra }),
+    }).catch(() => {});
+  } catch { /* never let stats break the app */ }
+}
+window.addEventListener('error', (ev) => { if (errorsSent++ < 5) track('error', { err: `${ev.message || 'error'} @${(ev.filename || '').split('/').pop()}:${ev.lineno || 0}` }); });
+window.addEventListener('unhandledrejection', (ev) => { if (errorsSent++ < 5) track('error', { err: `promise: ${ev.reason?.message || ev.reason}` }); });
+window.addEventListener('load', () => {
+  const nav = performance.getEntriesByType?.('navigation')?.[0];
+  setTimeout(() => track('open', { ms: Math.round(nav ? nav.domContentLoadedEventEnd : performance.now()) }), 0);
+});
+
 /* ---------- live score sharing ----------
    Scorer: "Go live" creates a match id + secret key. Every change to the live match PUTs the
    whole state (see store.set) to the Cloudflare relay in live/. Offline? The latest state is
@@ -990,10 +1016,18 @@ const watchUrl = (id) => `${location.origin}${location.pathname}#/watch/${id}`;
 const HEARTBEAT_MS = 60000;           // resend while live so viewers can tell the scorer is still online
 const STALE_MS = 150000;              // viewers warn after this long without an update
 
+function liveSummary(m) {
+  if (isGolf(m)) return golfShareTitle(m);
+  if (isCricket(m)) return cricketShareTitle(m);
+  const t = totals(m);
+  return `${teamName(m, 'home')} ${t.home}–${t.away} ${teamName(m, 'away')} · ${m.sport.name}`;
+}
+
 function packLive(m) {
-  if (isGolf(m)) return { ...packGolf(m), end: !!m.endedAt, stop: !!m.liveStopped };
-  if (isCricket(m)) return { ...packCricket(m), end: !!m.endedAt, stop: !!m.liveStopped };
+  if (isGolf(m)) return { ...packGolf(m), sum: liveSummary(m), end: !!m.endedAt, stop: !!m.liveStopped };
+  if (isCricket(m)) return { ...packCricket(m), sum: liveSummary(m), end: !!m.endedAt, stop: !!m.liveStopped };
   return {
+    sum: liveSummary(m),
     ...packMatch(m),
     c: { p: m.period, el: elapsedMs(m), run: !!m.clock.runningSince, br: !!m.inBreak },
     end: !!m.endedAt,
@@ -1031,6 +1065,7 @@ async function flushLive() {
       livePub.retry = 0;
       livePub.lastSent = Date.now();
       setLiveStatus('ok');
+      try { const res = await r.json(); if (Number.isFinite(res.viewers)) setViewerCount(res.viewers, res.peak); } catch { /* old server */ }
     }
   } catch {
     if (!livePub.pending) livePub.pending = job; // keep the newest state for the retry
@@ -1060,9 +1095,37 @@ function liveHeartbeat() {
 
 function liveButton(m) {
   if (!LIVE_API) return '';
+  if (m.live) ensureScorerSocket(m.live.id);
   return m.live
-    ? `<button id="live-badge" class="live-badge" data-action="live-menu" data-status="${livePub.status}">● LIVE</button>`
+    ? `<button id="live-badge" class="live-badge" data-action="live-menu" data-status="${livePub.status}">● LIVE<span id="live-viewers">${viewerCount.n ? ` · ${viewerCount.n}` : ''}</span></button>`
     : '<button class="btn-ghost btn-small" data-action="go-live">Go live</button>';
+}
+
+/* how many people are watching: the scorer keeps its own socket open (not counted as a viewer) */
+const viewerCount = { n: 0, peak: 0, id: null };
+let scorerWs = null, scorerWsTimer = null;
+function ensureScorerSocket(id) {
+  if (scorerWs && viewerCount.id === id && scorerWs.readyState <= 1) return;
+  closeScorerSocket();
+  viewerCount.id = id;
+  try {
+    scorerWs = new WebSocket(`${LIVE_API.replace(/^http/, 'ws')}/m/${id}/ws?role=scorer`);
+    scorerWs.onmessage = (e) => { try { const m = JSON.parse(e.data); if (Number.isFinite(m.viewers)) setViewerCount(m.viewers, m.peak); } catch {} };
+    scorerWs.onclose = () => { scorerWs = null; if (getLive()?.live?.id === id) scorerWsTimer = setTimeout(() => ensureScorerSocket(id), 5000); };
+  } catch { scorerWs = null; }
+}
+function closeScorerSocket() {
+  clearTimeout(scorerWsTimer);
+  if (scorerWs) { scorerWs.onclose = null; try { scorerWs.close(); } catch {} }
+  scorerWs = null;
+}
+function setViewerCount(n, peak) {
+  viewerCount.n = n;
+  viewerCount.peak = Math.max(viewerCount.peak, peak || 0, n);
+  const el = $('#live-viewers');
+  if (el) el.textContent = n ? ` · ${n}` : '';
+  const m = getLive();
+  if (m?.live && (m.livePeak || 0) < viewerCount.peak) { m.livePeak = viewerCount.peak; localStorage.setItem('sc.live', JSON.stringify(m)); }
 }
 
 async function shareLiveLink(m) {
@@ -1075,7 +1138,7 @@ async function shareLiveLink(m) {
 }
 
 /* ----- viewer ----- */
-const watch = { id: null, ws: null, msg: null, match: null, offset: 0, status: 'connecting', retry: 0, gone: false, timer: null, ping: null };
+const watch = { id: null, ws: null, msg: null, match: null, offset: 0, status: 'connecting', retry: 0, gone: false, timer: null, ping: null, viewers: 0 };
 
 function unpackLive(msg, offset) {
   const st = msg.state;
@@ -1121,6 +1184,7 @@ function connectWatch() {
     try { msg = JSON.parse(e.data); } catch { return; }
     watch.offset = msg.serverNow - Date.now();
     if (msg.pong) return;
+    if (Number.isFinite(msg.viewers) && !msg.state) { watch.viewers = msg.viewers; tickWatch(); return; }
     watch.status = 'live';
     if (msg.gone) { watch.gone = true; render(); return; }
     const prev = watch.match;
@@ -1193,7 +1257,8 @@ function watchStatusText() {
   const age = Date.now() + watch.offset - watch.msg.updatedAt;
   const mins = Math.floor(age / 60000);
   if (age > STALE_MS) return ['warn', `Scorer's phone offline – last update ${mins} min ago`];
-  return ['ok', 'Live · up to date'];
+  const where = isGolf(m) ? ` · on hole ${m.hole + 1}` : '';
+  return ['ok', `Live · up to date${where}${watch.viewers > 1 ? ` · ${watch.viewers} watching` : ''}`];
 }
 
 function tickWatch() {
@@ -1490,6 +1555,7 @@ function startGolfRound(f, sport) {
   rememberTeams(filled);
   store.set('lastSport', sport.id);
   store.set('lastCourse', course.id);
+  track('match_start', { sport: 'Golf' });
   store.set('live', {
     id: uid(), kind: 'golf', sport: clone(sport),
     course: { name: course.name, pars: course.pars.slice() },
@@ -1618,6 +1684,7 @@ function viewGolfMatch(m) {
   return `
     <div class="topbar"><button class="btn-ghost btn-small" data-go="history">‹ History</button><span class="tag">Golf</span></div>
     ${golfSummary(m, m.id)}
+    ${m.livePeak ? `<p class="tag">Live audience: up to ${m.livePeak} watching</p>` : ''}
     <div class="row">
       <button class="btn-primary" data-action="share-match" data-id="${esc(m.id)}">Share result</button>
       <button data-action="copy-match-link" data-id="${esc(m.id)}">Copy link</button>
@@ -1731,7 +1798,7 @@ function viewWatchGolf(m) {
   const saved = getHistory().some((h) => h.id === m.id);
   return `
     <div class="topbar"><span class="live-pill ${ended ? 'ft' : ''}">${ended ? 'Finished' : '● Live'}</span><span class="tag">Golf</span></div>
-    <p class="watch-status ${cls}" id="watch-status">${esc(ended ? 'Final scores' : statusText)}${ended ? '' : ` · on hole ${m.hole + 1}`}</p>
+    <p class="watch-status ${cls}" id="watch-status">${esc(ended ? 'Final scores' : statusText)}</p>
     ${golfSummary(m, null)}
     ${ended ? (saved ? `<button data-go="match/${esc(m.id)}">Saved in your history ›</button>` : '<button class="btn-primary" data-action="save-watched">Save to my history</button>') : ''}
     <button class="btn-ghost" data-go="">Open Scorecard</button>`;
@@ -1896,6 +1963,7 @@ function startCricket(f, sport) {
   store.set('lastSport', sport.id);
   store.set('lastOvers', overs);
   store.set('lastWkts', wickets);
+  track('match_start', { sport: 'Cricket' });
   store.set('live', {
     id: uid(), kind: 'cricket', sport: clone(sport), home, away, overs, wickets,
     battingFirst: f.elements.cfirst.value === 'away' ? 'away' : 'home',
@@ -2018,6 +2086,7 @@ function viewCricketMatch(m) {
   return `
     <div class="topbar"><button class="btn-ghost btn-small" data-go="history">‹ History</button><span class="tag">Cricket · ${m.overs} overs</span></div>
     ${cricketSummary(m)}
+    ${m.livePeak ? `<p class="tag">Live audience: up to ${m.livePeak} watching</p>` : ''}
     <div class="row">
       <button class="btn-primary" data-action="share-match" data-id="${esc(m.id)}">Share result</button>
       <button data-action="copy-match-link" data-id="${esc(m.id)}">Copy link</button>
@@ -2063,6 +2132,9 @@ async function finishCricket(early) {
   }
   const m2 = getLive();
   m2.endedAt = Date.now();
+  if (m2.live && viewerCount.peak) m2.livePeak = Math.max(m2.livePeak || 0, viewerCount.peak);
+  closeScorerSocket();
+  track('match_end', { sport: 'Cricket' });
   publishLive(m2);
   const h = getHistory();
   h.unshift(m2);
@@ -2136,6 +2208,117 @@ function editCricketForm(ref) {
   });
 }
 
+/* ---------- admin panel (#/admin, hidden) ----------
+   Reads /admin/stats from our server with the admin key (a Worker secret). Key kept on this
+   phone until "Log out". Shows live matches now, usage over time, where it's used and health. */
+const admin = { days: 7, data: null, error: '', loading: false };
+async function loadAdmin() {
+  const key = store.get('adminKey', '');
+  if (!key || !LIVE_API) return;
+  admin.loading = true; admin.error = '';
+  try {
+    const r = await fetch(`${LIVE_API}/admin/stats?days=${admin.days}`, { headers: { Authorization: `Bearer ${key}` } });
+    if (r.status === 403) { admin.error = 'That admin key isn’t right.'; store.del('adminKey'); }
+    else if (r.status === 503) admin.error = 'No admin key is set on the server yet (ADMIN_KEY secret).';
+    else if (!r.ok) admin.error = `Server error ${r.status}`;
+    else admin.data = await r.json();
+  } catch { admin.error = 'Couldn’t reach the server.'; }
+  admin.loading = false;
+  if (route()[0] === 'admin') render();
+}
+
+const sumBy = (rows, metric) => {
+  const out = {};
+  for (const r of rows) if (r.metric === metric) out[r.dim] = (out[r.dim] || 0) + r.n;
+  return Object.entries(out).sort((a, b) => b[1] - a[1]);
+};
+const perDay = (rows, metric, dim, from, days) => {
+  const map = {};
+  for (const r of rows) if (r.metric === metric && r.dim === dim) map[r.day] = (map[r.day] || 0) + r.n;
+  return Array.from({ length: days }, (_, i) => {
+    const day = new Date(Date.parse(from) + i * 864e5).toISOString().slice(0, 10);
+    return { day, n: map[day] || 0 };
+  });
+};
+const shortDay = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+
+/* single-series column chart: thin bars (<=24px), 4px rounded tops, 2px gaps, hairline baseline,
+   max value labelled, every bar has a tooltip (hover, or tap shows it) */
+function barChart(points, what) {
+  const W = 340, H = 120, top = 18, base = H - 20;
+  const max = Math.max(1, ...points.map((p) => p.n));
+  const slot = W / points.length;
+  const bw = Math.max(2, Math.min(24, slot - 2));
+  const maxI = points.findIndex((p) => p.n === max);
+  const bars = points.map((p, i) => {
+    const h = p.n ? Math.max(2, (p.n / max) * (base - top)) : 0;
+    const x = i * slot + (slot - bw) / 2, y = base - h, r = Math.min(4, bw / 2, h);
+    const tip = `${shortDay(p.day)}: ${p.n} ${what}`;
+    const path = h ? `M${x},${base} V${y + r} Q${x},${y} ${x + r},${y} H${x + bw - r} Q${x + bw},${y} ${x + bw},${y + r} V${base} Z` : '';
+    return `<g class="bar" data-tip="${esc(tip)}"><rect x="${i * slot}" y="${top - 10}" width="${slot}" height="${base - top + 10}" fill="transparent"/><title>${esc(tip)}</title>${path ? `<path d="${path}"/>` : ''}</g>`;
+  }).join('');
+  const label = max > 0 && points[maxI].n ? `<text x="${maxI * slot + slot / 2}" y="${base - ((points[maxI].n / max) * (base - top)) - 5}" text-anchor="middle" class="lbl">${points[maxI].n}</text>` : '';
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(what)} per day">
+    <line x1="0" x2="${W}" y1="${base + 0.5}" y2="${base + 0.5}" class="axis"/>${bars}${label}
+    <text x="0" y="${H - 4}" class="tick">${esc(shortDay(points[0].day))}</text>
+    <text x="${W}" y="${H - 4}" text-anchor="end" class="tick">${esc(shortDay(points[points.length - 1].day))}</text>
+  </svg>`;
+}
+
+function viewAdmin() {
+  const head = '<div class="topbar"><button class="btn-ghost btn-small" data-go="">‹ Home</button><h2>Admin</h2></div>';
+  if (!LIVE_API) return `${head}<p class="empty">This copy of the app has no server connected.</p>`;
+  if (!store.get('adminKey', '')) {
+    return `${head}
+      <form id="admin-form" class="stack">
+        <label>Admin key<input name="key" type="password" autocomplete="current-password" required></label>
+        <button class="btn-primary" type="submit">Open admin</button>
+        ${admin.error ? `<p class="muted">${esc(admin.error)}</p>` : ''}
+      </form>`;
+  }
+  if (!admin.data && !admin.loading && !admin.error) loadAdmin();
+  const d = admin.data;
+  const ranges = [1, 7, 30, 90].map((n) => `<button class="btn-small ${n === admin.days ? 'btn-primary' : ''}" data-action="admin-days" data-n="${n}">${n === 1 ? 'Today' : `${n} days`}</button>`).join('');
+  const controls = `<div class="admin-ranges">${ranges}<button class="btn-small" data-action="admin-refresh">Refresh</button><button class="btn-small btn-ghost" data-action="admin-logout">Log out</button></div>`;
+  if (admin.error) return `${head}${controls}<p class="empty">${esc(admin.error)}</p>`;
+  if (!d) return `${head}${controls}<p class="empty">Loading…</p>`;
+  const ev = Object.fromEntries(sumBy(d.daily, 'event'));
+  const tile = (n, label) => `<div class="card admin-tile"><b>${n || 0}</b><span>${label}</span></div>`;
+  const list = (rows, empty) => (rows.length ? `<table class="admin-table">${rows.slice(0, 12).map(([k, n]) => `<tr><td>${esc(k)}</td><td>${n}</td></tr>`).join('')}</table>` : `<p class="muted">${empty}</p>`);
+  const opens = perDay(d.daily, 'event', 'open', d.from, d.days);
+  const starts = perDay(d.daily, 'event', 'match_start', d.from, d.days);
+  const ago = (t) => { const m = Math.round((d.now - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+  return `${head}${controls}
+    <h3>Live now</h3>
+    ${d.live.length ? `<ul class="list">${d.live.map((l) => `<li><button class="list-item" data-go="watch/${esc(l.id)}">
+      <span class="grow"><span>${esc(l.sum || 'Live match')}</span><br><span class="tag">${esc(l.sport || '')} · updated ${ago(l.updated)}</span></span>
+      <span class="admin-viewers"><b>${l.viewers}</b><small>watching<br>peak ${l.peak}</small></span></button></li>`).join('')}</ul>
+      <p class="tag">${d.live.reduce((t, l) => t + l.viewers, 0)} people watching right now</p>` : '<p class="muted">No live matches right now.</p>'}
+    <h3>Usage</h3>
+    <div class="admin-tiles">
+      ${tile(ev.open, 'app opens')}${tile(ev.match_start, 'matches started')}${tile(ev.match_end, 'finished')}
+      ${tile(ev.live_start, 'went live')}${tile((ev.share || 0) + (ev.copy_link || 0), 'shares')}${tile(ev.error, 'errors')}
+    </div>
+    ${d.days > 1 ? `<p class="chart-title">App opens per day</p>${barChart(opens, 'opens')}
+      <p class="chart-title">Matches started per day</p>${barChart(starts, 'matches started')}
+      <details class="admin-details"><summary>Show as table</summary><table class="admin-table">
+        <tr><th>Day</th><th>Opens</th><th>Matches</th></tr>
+        ${opens.map((o, i) => `<tr><td>${shortDay(o.day)}</td><td>${o.n}</td><td>${starts[i].n}</td></tr>`).join('')}</table></details>` : ''}
+    <h3>Sports</h3>${list(sumBy(d.daily, 'match_start_sport'), 'No matches yet.')}
+    <h3>Where</h3>${list(sumBy(d.daily, 'country'), 'No data yet.')}
+    <h3>Devices</h3>${list(sumBy(d.daily, 'device'), 'No data yet.')}
+    <h3>Health</h3>
+    <p class="chart-title">Load time</p>${list(sumBy(d.daily, 'load'), 'No data yet.')}
+    <p class="chart-title">App versions in use</p>${list(sumBy(d.daily, 'version'), 'No data yet.')}
+    <p class="chart-title">Latest errors</p>
+    ${d.errors.length ? `<ul class="admin-errors">${d.errors.slice(0, 15).map((e) => `<li><span class="tag">${new Date(e.ts).toLocaleString()} · v${esc(e.ver)} · ${esc(e.device)} · ${esc(e.country)}</span><br>${esc(e.msg)}</li>`).join('')}</ul>` : '<p class="muted">No errors. 🎉</p>'}
+    <p class="muted form-hint">Anonymous counts only. Days are UTC. Numbers exclude people who turned off usage stats.</p>`;
+}
+viewAdmin.after = () => {
+  const f = $('#admin-form');
+  if (f) f.addEventListener('submit', (e) => { e.preventDefault(); store.set('adminKey', f.elements.key.value.trim()); admin.data = null; admin.error = ''; loadAdmin(); render(); });
+};
+
 /* ---------- help, FAQ and welcome ----------
    One copy of the content: shown in the app at #/help, and the same link works in any browser
    for people who haven't installed it. Plain strings with a little inline HTML (<b>, <i>). */
@@ -2189,7 +2372,8 @@ const HELP = {
     ] },
     { id: 'live', title: 'Live scores for people not at the game', body: [
       'During a match, round or innings, tap <b>Go live</b> at the top and send the link. Viewers see the score and a ticking clock, with a big flash when someone scores. Golf viewers see the leaderboard and current hole. Cricket viewers see each over and <b>FOUR!</b> / <b>SIX!</b> / <b>WICKET!</b>.',
-      'The red <b>LIVE</b> badge turns grey when your phone has no signal. Scores you add still count, and viewers catch up when you reconnect.',
+      'The red <b>LIVE</b> badge shows how many people are watching, e.g. <b>● LIVE · 4</b>. Viewers see it too (“4 watching”), and the most at once is saved with the match.',
+      'The badge turns grey when your phone has no signal. Scores you add still count, and viewers catch up when you reconnect.',
       'Tap the <b>LIVE</b> badge to share the link again, <b>Copy live link</b>, or stop sharing. Live links show the final score afterwards and are deleted after 30 days.',
     ] },
     { id: 'sports', title: 'Sports, scoring and teams', body: [
@@ -2237,7 +2421,9 @@ const HELP = {
     { q: 'Why is a player missing from Top scorers?', a: 'Top scorers only counts scores with a shirt number, in finished matches in History. Check the match had <b>Track scorers</b> on, and add any missing numbers in the <b>Log</b>.' },
     { q: 'Can two people score the same match?', a: 'Not yet. Only the phone that tapped <b>Go live</b> can update a live match.' },
     { q: 'How do I get the latest version?', a: 'When an update is ready, a green <b>New version available</b> bar appears. Tap it. The version number is at the bottom of every screen.' },
-    { q: 'Is my data private?', a: 'Matches stay on your phone. A shared result link carries that match inside the link itself. Live matches pass through our live-score server and are deleted 30 days after the last update. There are no accounts or tracking.' },
+    { q: 'Is my data private?', a: 'Matches stay on your phone. A shared result link carries that match inside the link itself. Live matches pass through our live-score server and are deleted 30 days after the last update. There are no accounts, no cookies and no advertising trackers. The app sends a few anonymous usage counts (see below), which you can turn off.' },
+    { q: 'What does “Share anonymous usage stats” send?', a: 'Small counts to our own server: app opened (with load time), match started or finished (and the sport), went live, shared or copied a link, and error messages. It also sends the app version, phone type (iPhone, Android or computer, installed or browser) and the country, which comes from the connection. No names, teams, scores, IDs or IP addresses are kept. Turn it off in <b>Settings → Privacy</b>.' },
+    { q: 'How do I see how many people are watching?', a: 'While live, the <b>LIVE</b> badge shows the number watching. Tap it to see the most so far. After the match, the match screen shows the biggest live audience.' },
   ],
 };
 
@@ -2337,6 +2523,9 @@ function viewSettings() {
     <h3>Time-up alerts</h3>
     <label class="check"><input type="checkbox" data-action="toggle-sound" ${store.get('sound', true) === false ? '' : 'checked'}> Beep when a half (or period) is up</label>
     <p class="muted" style="font-size:.95rem">The clock always flashes, and Android phones also vibrate.</p>
+    <h3>Privacy</h3>
+    <label class="check"><input type="checkbox" data-action="toggle-stats" ${statsOn() ? 'checked' : ''}> Share anonymous usage stats</label>
+    <p class="muted" style="font-size:.95rem">Helps improve the app: which sports are used, errors and speed. Nothing that identifies you. See Help → FAQ.</p>
     <h3>Saved teams &amp; players</h3>
     ${teams.length ? `<ul class="list">${teams.map((t, i) => `
       <li class="list-item"><span class="grow">${esc(t)}${squadFor(t) ? `<br><span class="tag">Squad: ${Object.keys(squadFor(t).players).length} players</span>` : ''}</span><button class="btn-small btn-ghost" data-go="squad/${encodeURIComponent(t)}">Squad</button><button class="btn-small btn-ghost" data-action="delete-team" data-i="${i}" aria-label="Delete ${esc(t)}">✕</button></li>`).join('')}</ul>`
@@ -2562,6 +2751,9 @@ const actions = {
     if (!ok || !m) return;
     if (!m.inBreak) blowWhistle(m);
     m.endedAt = Date.now();
+    if (m.live && viewerCount.peak) m.livePeak = Math.max(m.livePeak || 0, viewerCount.peak);
+    closeScorerSocket();
+    track('match_end', { sport: m.sport.name });
     publishLive(m); // viewers see the final result
     const h = getHistory();
     h.unshift(m);
@@ -2622,6 +2814,10 @@ const actions = {
     });
   },
   'debug-cue'() { cue(); },
+  'admin-days'(el) { admin.days = Number(el.dataset.n); admin.data = null; loadAdmin(); render(); },
+  'admin-refresh'() { admin.data = null; loadAdmin(); render(); },
+  'admin-logout'() { store.del('adminKey'); admin.data = null; admin.error = ''; render(); },
+  'toggle-stats'(el) { store.set('stats', el.checked); toast(el.checked ? 'Thanks for sharing anonymous stats' : 'Usage stats turned off'); },
   'toggle-sound'(el) {
     store.set('sound', el.checked);
     if (el.checked) { armAudio(); beep(); }
@@ -2631,6 +2827,7 @@ const actions = {
     if (!LIVE_API) return toast("Live sharing isn't set up yet");
     if (!getLive()?.live) {
       updateLive((m) => { m.live = { id: randomToken(15), key: randomToken(24), since: Date.now() }; });
+      track('live_start', { sport: getLive().sport.name });
       if (navigator.vibrate) navigator.vibrate(40);
     }
     await shareLiveLink(getLive());
@@ -2638,7 +2835,8 @@ const actions = {
   async 'live-menu'() {
     const m = getLive();
     if (!m?.live) return;
-    const statusText = { ok: 'Viewers are up to date.', pending: 'No signal – updates will send when you reconnect.', idle: 'Connecting…' }[livePub.status] || '';
+    const statusText = ({ ok: 'Viewers are up to date.', pending: 'No signal – updates will send when you reconnect.', idle: 'Connecting…' }[livePub.status] || '')
+      + ` ${viewerCount.n} watching now${viewerCount.peak ? ` (most so far: ${viewerCount.peak})` : ''}.`;
     openModal(`
       <h2>Live sharing</h2>
       <p class="muted">${esc(statusText)}</p>
@@ -2653,6 +2851,8 @@ const actions = {
       if (res !== 'stop') return;
       updateLive((m) => { m.liveStopped = true; });     // last update tells viewers it stopped
       updateLive((m) => { delete m.live; delete m.liveStopped; });
+      closeScorerSocket();
+      viewerCount.n = 0;
       toast('Live sharing stopped');
     });
   },
@@ -2671,7 +2871,7 @@ const actions = {
   },
   'copy-match-link'(el) {
     const m = getMatch(el.dataset.id);
-    if (m) copyText(matchLink(m)); // pass the promise: keeps the tap's permission on iPhone
+    if (m) { copyText(matchLink(m)); track('copy_link', { sport: m.sport.name }); } // promise keeps iPhone's tap permission
   },
   async 'share-match'(el) {
     const m = getMatch(el.dataset.id);
@@ -2721,6 +2921,9 @@ const actions = {
     const m2 = getLive();
     commitHole(m2);
     m2.endedAt = Date.now();
+    if (m2.live && viewerCount.peak) m2.livePeak = Math.max(m2.livePeak || 0, viewerCount.peak);
+    closeScorerSocket();
+    track('match_end', { sport: 'Golf' });
     publishLive(m2);
     const h = getHistory();
     h.unshift(m2);
@@ -2816,6 +3019,8 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('click', (e) => {
   if (e.target.matches('select')) return; // selects handle their own change events
+  const bar = e.target.closest('.chart .bar');
+  if (bar) return toast(bar.dataset.tip);
   armAudio();
   const el = e.target.closest('[data-go],[data-action],[data-score],[data-modal]');
   if (!el) return;

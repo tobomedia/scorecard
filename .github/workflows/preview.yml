@@ -1,0 +1,76 @@
+name: Preview (branches)
+
+# Every push to a branch other than main deploys a separate preview copy:
+#   - live server:  scorecard-live-preview (own Durable Objects: test data never mixes with real data)
+#   - app:          Cloudflare Pages project "scorecard-preview", branch alias <branch>.scorecard-preview.pages.dev
+# Needs the Cloudflare token to include "Cloudflare Pages: Edit".
+
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    env:
+      HAS_CLOUDFLARE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HAS_ADMIN: ${{ secrets.ADMIN_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Stop if Cloudflare isn't configured
+        if: env.HAS_CLOUDFLARE != 'true'
+        run: echo "::warning::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets to get preview deploys" && exit 1
+
+      - name: Deploy preview live server
+        id: live
+        working-directory: live
+        run: |
+          npx --yes wrangler@4.156.0 deploy --env preview | tee ../wrangler-live.log
+          url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' ../wrangler-live.log | head -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Set admin key on preview server
+        if: env.HAS_ADMIN == 'true'
+        continue-on-error: true
+        working-directory: live
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: printf '%s' "$ADMIN_KEY" | npx --yes wrangler@4.156.0 secret put ADMIN_KEY --env preview
+
+      - name: Build preview app
+        run: node scripts/build.mjs _site
+        env:
+          BUILD_NUMBER: preview-${{ github.run_number }}
+          LIVE_API_URL: ${{ steps.live.outputs.url }}
+
+      - name: Deploy to Cloudflare Pages
+        id: pages
+        run: |
+          npx --yes wrangler@4.156.0 pages project create scorecard-preview --production-branch main 2>/dev/null || true
+          npx --yes wrangler@4.156.0 pages deploy _site --project-name scorecard-preview --branch "${GITHUB_REF_NAME}" --commit-dirty=true | tee pages.log
+          url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.pages\.dev' pages.log | tail -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Preview links
+        run: |
+          {
+            echo "### Preview ready"
+            echo "- App: ${{ steps.pages.outputs.url }}"
+            echo "- Live server: ${{ steps.live.outputs.url }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Preview app: ${{ steps.pages.outputs.url }}"

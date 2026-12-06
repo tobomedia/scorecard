@@ -71,6 +71,7 @@ const HELP_TERMS = [
   'Start 2nd innings', 'runs completed', 'run out', 'Finish match', 'Golf courses', 'Quick round', 'Card', 'Edit round', 'full screen',
   'New version available', 'Low Power Mode',
   'Track scorers', 'Squad', 'Top scorers', 'Skip',
+  'watching', 'Share anonymous usage stats', 'Settings → Privacy',
 ];
 {
   const src = read('app.js').toString();

@@ -207,6 +207,25 @@ When you watch a match you lose track of the score breakdown, who scored when an
 - **Top scorers** (History): for each team and sport, adds up each player's made scores and points across finished matches.
 - **Pro later** (see `docs/PRO-PLAN.md`): Track scorers and Top scorers will become Pro features.
 
+### 6.7i Viewer counts, usage stats and admin (branch `feature/insights`)
+
+- **Viewer counts:**
+  - The live server counts open viewer connections. The scorer's own socket (`?role=scorer`) isn't counted.
+  - It pushes `{ viewers, peak }` to the scorer and to viewers.
+  - The scorer's badge shows **● LIVE · 4**, viewers see "4 watching", and the peak is saved with the match ("Live audience: up to N watching").
+- **Anonymous usage stats** (`POST /e` to the Worker):
+  - **Events:** open (with load ms), match_start and match_end (with sport), live_start, share, copy_link, error.
+  - **Context:** app version, device type, installed vs browser, and country from Cloudflare.
+  - **Not collected:** cookies, IDs, stored IPs, team names or scores.
+  - **Storage:** the `Stats` Durable Object keeps daily totals (400 days) and the last 200 errors.
+  - **Off switch:** Settings → Privacy → Share anonymous usage stats, on by default.
+- **Admin panel** (`#/admin`, hidden):
+  - The admin key is checked against the Worker secret `ADMIN_KEY`.
+  - **Live now:** each live match's summary line, viewers and peak, plus the total watching.
+  - **Usage:** totals for today / 7 / 30 / 90 days, opens and matches started per day as single-series bar charts with a table view, plus sports, countries and devices.
+  - **Health:** load-time buckets, app versions and latest errors.
+- **Preview deploys:** pushing a non-main branch deploys `scorecard-live-preview` and a Cloudflare Pages preview site (`.github/workflows/preview.yml`). They have separate data from production.
+
 ### 6.8 History
 
 - A list of finished matches: date, sport, teams, final score.

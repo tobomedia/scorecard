@@ -755,3 +755,26 @@ dialog:focus { outline: none; }
 .stats-table tr.top th.name { color: var(--lime); }
 .np-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .np-grid button { min-width: 0; padding: 0; border-width: 10px; border-image-width: 10px; }
+
+/* ---------- Admin panel ---------- */
+.admin-ranges { display: flex; flex-wrap: wrap; gap: 6px; }
+.admin-ranges button { min-height: 40px; padding: 0 10px; font-size: .95rem; border-width: 8px; border-image-width: 8px; }
+.admin-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.admin-tile { display: flex; flex-direction: column; align-items: center; padding: 8px 4px; }
+.admin-tile b { font-size: 1.7rem; font-variant-numeric: tabular-nums; }
+.admin-tile span { font-size: .85rem; color: var(--muted); text-align: center; }
+.admin-viewers { display: flex; align-items: center; gap: 6px; text-align: right; }
+.admin-viewers b { font-size: 1.6rem; color: var(--lime); }
+.admin-viewers small { font-size: .75rem; color: var(--muted); line-height: 1.1; }
+.admin-table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+.admin-table td, .admin-table th { padding: 6px 4px; border-bottom: 1px solid #2c3647; text-align: left; }
+.admin-table td:last-child, .admin-table th:not(:first-child), .admin-table td:not(:first-child) { text-align: right; }
+.admin-errors { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; font-size: .95rem; overflow-wrap: anywhere; }
+.admin-details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
+.chart-title { font-weight: 700; margin: 6px 0 0; color: var(--text); }
+.chart { width: 100%; height: auto; display: block; }
+.chart .bar path { fill: #6aa300; }
+.chart .bar:hover path { fill: #7fbf00; }
+.chart .axis { stroke: #2c3647; stroke-width: 1; }
+.chart .tick, .chart .lbl { fill: var(--muted); font-size: 11px; }
+.chart .lbl { fill: var(--text); font-weight: 700; }

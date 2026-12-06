@@ -1,5 +1,7 @@
-# Live score relay. Deployed automatically by .github/workflows/deploy.yml
-# when the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repo secrets are set.
+# Live score relay + anonymous usage stats + admin API.
+# Production: deployed by .github/workflows/deploy.yml (main).
+# Preview:    deployed by .github/workflows/preview.yml (feature branches) as scorecard-live-preview,
+#             with its own Durable Objects, so test data never mixes with real data.
 name = "scorecard-live"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
@@ -9,7 +11,35 @@ workers_dev = true
 name = "LIVE"
 class_name = "LiveMatch"
 
+[[durable_objects.bindings]]
+name = "STATS"
+class_name = "Stats"
+
 # Free plan only supports SQLite-backed Durable Objects
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["LiveMatch"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Stats"]
+
+[env.preview]
+name = "scorecard-live-preview"
+workers_dev = true
+
+[[env.preview.durable_objects.bindings]]
+name = "LIVE"
+class_name = "LiveMatch"
+
+[[env.preview.durable_objects.bindings]]
+name = "STATS"
+class_name = "Stats"
+
+[[env.preview.migrations]]
+tag = "v1"
+new_sqlite_classes = ["LiveMatch"]
+
+[[env.preview.migrations]]
+tag = "v2"
+new_sqlite_classes = ["Stats"]

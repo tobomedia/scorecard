@@ -36,6 +36,10 @@ Goal: cover running costs plus a bit. Scoring stays free.
 
 - A **Ko-fi** link (no fee on tips) in Help and Settings, plus a small, dismissible line after a match ends.
 
+## Later: invite-only access code
+
+- Optionally require a code to use the app at all (e.g. a closed beta, or club-only installs). It would reuse the pass-code and club-code checks above.
+
 ## Before building
 
 - [ ] Stripe account (UK), products for the 6- and 12-month passes, Radar rule blocking non-GB cards
