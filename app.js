@@ -2208,6 +2208,20 @@ function editCricketForm(ref) {
   });
 }
 
+/* Secret way into the admin panel, which also works in the home-screen app (no address bar):
+   hold the version number at the bottom of any screen for 5 seconds. */
+let adminHold = null;
+document.addEventListener('pointerdown', (e) => {
+  if (!e.target.closest('.app-version')) return;
+  clearTimeout(adminHold);
+  adminHold = setTimeout(() => { adminHold = null; if (navigator.vibrate) navigator.vibrate([40, 60, 40]); go('admin'); }, 5000);
+});
+const cancelAdminHold = () => { clearTimeout(adminHold); adminHold = null; };
+document.addEventListener('pointerup', cancelAdminHold);
+document.addEventListener('pointercancel', cancelAdminHold);
+document.addEventListener('pointerout', (e) => { if (e.target.closest?.('.app-version')) cancelAdminHold(); });
+document.addEventListener('contextmenu', (e) => { if (e.target.closest('.app-version')) e.preventDefault(); });
+
 /* ---------- admin panel (#/admin, hidden) ----------
    Reads /admin/stats from our server with the admin key (a Worker secret). Key kept on this
    phone until "Log out". Shows live matches now, usage over time, where it's used and health. */

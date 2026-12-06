@@ -778,3 +778,6 @@ dialog:focus { outline: none; }
 .chart .axis { stroke: #2c3647; stroke-width: 1; }
 .chart .tick, .chart .lbl { fill: var(--muted); font-size: 11px; }
 .chart .lbl { fill: var(--text); font-weight: 700; }
+
+/* long-press on the version opens admin: stop iPhone's text/callout menu getting in the way */
+.app-version { -webkit-touch-callout: none; touch-action: manipulation; }

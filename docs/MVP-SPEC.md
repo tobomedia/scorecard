@@ -219,7 +219,7 @@ When you watch a match you lose track of the score breakdown, who scored when an
   - **Not collected:** cookies, IDs, stored IPs, team names or scores.
   - **Storage:** the `Stats` Durable Object keeps daily totals (400 days) and the last 200 errors.
   - **Off switch:** Settings → Privacy → Share anonymous usage stats, on by default.
-- **Admin panel** (`#/admin`, hidden):
+- **Admin panel** (`#/admin`, hidden; in the home-screen app, hold the version number for 5 s to open it):
   - The admin key is checked against the Worker secret `ADMIN_KEY`.
   - **Live now:** each live match's summary line, viewers and peak, plus the total watching.
   - **Usage:** totals for today / 7 / 30 / 90 days, opens and matches started per day as single-series bar charts with a table view, plus sports, countries and devices.

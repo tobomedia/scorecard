@@ -79,3 +79,7 @@ LIVE_API_URL=http://127.0.0.1:8787 node scripts/build.mjs && cd _site && python3
 ## Help & FAQ
 
 The in-app Help (`HELP` in `app.js`, also at `…/#/help`) must be updated with every change that affects how the app is used. The build fails if Help stops mentioning any feature in `HELP_TERMS` (`scripts/build.mjs`). See `CLAUDE.md`.
+
+## Admin panel
+
+Owner-only stats at `…/#/admin`, unlocked with the `ADMIN_KEY` repository secret (set on the Worker by the deploy). In the home-screen app, which has no address bar, **hold the version number at the bottom of any screen for 5 seconds** to open it. Tapping the version 5 times toggles debug mode.
