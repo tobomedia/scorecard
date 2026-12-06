@@ -14,7 +14,10 @@
 // Usage stats: POST /e with anonymous events (no IDs, no IP stored; country from Cloudflare).
 // One Stats Durable Object keeps daily totals, recent errors and a register of live matches.
 //
-// Admin: GET /admin/stats?days=30 with Authorization: Bearer <ADMIN_KEY> (a Worker secret).
+// Presence: GET /p (WebSocket) while the app is open and visible: { s: screen } messages. One
+// Presence Durable Object counts who's using the app right now (no IDs: just screen/device/country).
+//
+// Admin: GET /admin/stats?days=30 and GET /admin/realtime with Authorization: Bearer <ADMIN_KEY>.
 
 import { DurableObject } from 'cloudflare:workers';
 
@@ -22,7 +25,8 @@ const ID_RE = /^\/m\/([A-Za-z0-9_-]{16,64})(\/ws)?$/;
 const MAX_BODY = 64 * 1024;
 const MIN_KEY = 24;
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const EVENTS = new Set(['open', 'match_start', 'match_end', 'live_start', 'share', 'copy_link', 'error']);
+const EVENTS = new Set(['open', 'match_start', 'match_end', 'live_start', 'share', 'copy_link', 'error', 'session_end']);
+const SCREEN_RE = /^[a-z-]{1,20}$/;
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -50,6 +54,7 @@ function sameKey(a, b) {
 }
 
 const stats = (env) => env.STATS.get(env.STATS.idFromName('global'));
+const presence = (env) => env.PRESENCE.get(env.PRESENCE.idFromName('global'));
 const clip = (s, n) => String(s ?? '').slice(0, n);
 
 export default {
@@ -67,12 +72,31 @@ export default {
       list = (Array.isArray(list) ? list : [list]).slice(0, 20).filter((e) => e && EVENTS.has(e.e));
       if (!list.length) return json({ ok: true });
       const country = clip(req.cf?.country || 'XX', 2);
+      const num = (x, max) => (Number.isFinite(x) ? Math.max(0, Math.min(Math.round(x), max)) : 0);
       const clean = list.map((e) => ({
         e: e.e, sport: clip(e.sport, 30), v: clip(e.v, 24), d: clip(e.d, 12), i: !!e.i,
         ms: Number.isFinite(e.ms) ? Math.max(0, Math.min(e.ms, 120000)) : null, err: clip(e.err, 300), country,
+        src: clip(e.src, 60), nv: !!e.nv, fd: !!e.fd, fw: !!e.fw, fm: !!e.fm, ns: !!e.ns,
+        secs: num(e.secs, 6 * 3600), views: num(e.views, 1000),
+        screens: Object.fromEntries(Object.entries(e.screens && typeof e.screens === 'object' ? e.screens : {})
+          .filter(([k]) => SCREEN_RE.test(k)).slice(0, 15).map(([k, n]) => [k, num(n, 500)])),
       }));
       ctx.waitUntil(stats(env).record(clean).catch(() => {}));
       return json({ ok: true });
+    }
+
+    if (url.pathname === '/p') {
+      if (req.headers.get('Upgrade') !== 'websocket') return json({ error: 'expected websocket' }, 426);
+      const fwd = new Request(req.url, req);
+      fwd.headers.set('x-country', clip(req.cf?.country || 'XX', 2));
+      return presence(env).fetch(fwd);
+    }
+
+    if (url.pathname === '/admin/realtime' && req.method === 'GET') {
+      if (!env.ADMIN_KEY) return json({ error: 'admin key not configured' }, 503);
+      const key = (req.headers.get('Authorization') || '').replace(/^Bearer\s*/i, '');
+      if (!sameKey(key, env.ADMIN_KEY)) return json({ error: 'forbidden' }, 403);
+      return json(await presence(env).snapshot());
     }
 
     if (url.pathname === '/admin/stats' && req.method === 'GET') {
@@ -207,9 +231,10 @@ export class Stats extends DurableObject {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS live (id TEXT PRIMARY KEY, sum TEXT, sport TEXT, ended INTEGER, viewers INTEGER, peak INTEGER, updated INTEGER)`);
   }
 
-  bump(day, metric, dim) {
-    this.sql.exec(`INSERT INTO daily (day, metric, dim, n) VALUES (?, ?, ?, 1)
-      ON CONFLICT (day, metric, dim) DO UPDATE SET n = n + 1`, day, metric, String(dim || '?'));
+  bump(day, metric, dim, by = 1) {
+    if (!by) return;
+    this.sql.exec(`INSERT INTO daily (day, metric, dim, n) VALUES (?, ?, ?, ?)
+      ON CONFLICT (day, metric, dim) DO UPDATE SET n = n + excluded.n`, day, metric, String(dim || '?'), by);
   }
 
   async record(list) {
@@ -222,6 +247,18 @@ export class Stats extends DurableObject {
         this.bump(day, 'device', `${e.d || '?'}${e.i ? ' app' : ' browser'}`);
         this.bump(day, 'version', e.v || '?');
         if (e.ms != null) this.bump(day, 'load', e.ms < 1000 ? '<1s' : e.ms < 2000 ? '1–2s' : e.ms < 4000 ? '2–4s' : '4s+');
+        this.bump(day, 'source', e.src || 'direct');
+        this.bump(day, 'visitor', e.nv ? 'new' : 'returning');
+        // first visit today / this week / this month, decided on the phone (no IDs sent)
+        if (e.fd) this.bump(day, 'uniq', 'day');
+        if (e.fw) this.bump(day, 'uniq', 'week');
+        if (e.fm) this.bump(day, 'uniq', 'month');
+      }
+      if (e.e === 'session_end') {
+        if (e.ns) this.bump(day, 'engage', 'sessions');
+        this.bump(day, 'engage', 'seconds', e.secs);
+        this.bump(day, 'engage', 'views', e.views);
+        for (const [k, n] of Object.entries(e.screens)) this.bump(day, 'screen', k, n);
       }
       if (e.e === 'error') {
         this.sql.exec(`INSERT INTO errors (ts, msg, ver, device, country) VALUES (?, ?, ?, ?, ?)`, Date.now(), e.err || '?', e.v || '?', e.d || '?', e.country);
@@ -250,5 +287,71 @@ export class Stats extends DurableObject {
     // live now: not ended and updated in the last 3 hours
     const live = this.sql.exec(`SELECT id, sum, sport, viewers, peak, updated FROM live WHERE ended = 0 AND updated > ? ORDER BY updated DESC`, Date.now() - 3 * 3600e3).toArray();
     return { days, from, daily, errors, live, now: Date.now() };
+  }
+}
+
+/* One instance ('global'): who has the app open right now. Each open, visible app holds a
+   hibernating WebSocket with an attachment { s: screen, d: device, c: country, since }.
+   Per-minute active counts are kept for 2 days for the real-time chart. */
+export class Presence extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, n INTEGER)`);
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({
+      s: SCREEN_RE.test(url.searchParams.get('s') || '') ? url.searchParams.get('s') : 'home',
+      d: clip(url.searchParams.get('d'), 20), c: clip(req.headers.get('x-country') || 'XX', 2), since: Date.now(),
+    });
+    this.tally();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  open(except) { return this.ctx.getWebSockets().filter((w) => w !== except && w.readyState === 1); }
+
+  /* remember the highest count seen in this minute */
+  tally(except) {
+    const n = this.open(except).length;
+    const minute = Math.floor(Date.now() / 60000);
+    this.sql.exec(`INSERT INTO minutes (minute, n) VALUES (?, ?) ON CONFLICT (minute) DO UPDATE SET n = MAX(n, excluded.n)`, minute, n);
+    if (Math.random() < 0.02) this.sql.exec(`DELETE FROM minutes WHERE minute < ?`, minute - 2 * 1440);
+  }
+
+  webSocketMessage(ws, msg) {
+    if (msg === 'ping') { ws.send('pong'); return; }
+    try {
+      const m = JSON.parse(msg);
+      if (SCREEN_RE.test(m.s || '')) ws.serializeAttachment({ ...ws.deserializeAttachment(), s: m.s });
+    } catch { /* ignore junk */ }
+  }
+
+  webSocketClose(ws, code) {
+    try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch { /* closed */ }
+    this.tally(ws);
+  }
+
+  webSocketError(ws) { this.tally(ws); }
+
+  async snapshot() {
+    const people = this.open().map((w) => w.deserializeAttachment() || {});
+    const group = (k) => Object.entries(people.reduce((o, p) => { o[p[k] || '?'] = (o[p[k] || '?'] || 0) + 1; return o; }, {})).sort((a, b) => b[1] - a[1]);
+    const now = Math.floor(Date.now() / 60000);
+    const rows = this.sql.exec(`SELECT minute, n FROM minutes WHERE minute > ? ORDER BY minute`, now - 30).toArray();
+    const before = this.sql.exec(`SELECT n FROM minutes WHERE minute <= ? ORDER BY minute DESC LIMIT 1`, now - 30).toArray()[0];
+    // fill forward: a minute with no change keeps the previous count
+    const byMin = Object.fromEntries(rows.map((r) => [r.minute, r.n]));
+    let last = before ? before.n : 0;
+    const perMinute = [];
+    for (let m = now - 29; m <= now; m++) { if (byMin[m] != null) last = byMin[m]; perMinute.push({ t: m * 60000, n: m === now ? Math.max(last, people.length) : last }); }
+    return {
+      active: people.length, screens: group('s'), countries: group('c'), devices: group('d'), perMinute,
+      longest: people.length ? Math.round((Date.now() - Math.min(...people.map((p) => p.since || Date.now()))) / 60000) : 0,
+      now: Date.now(),
+    };
   }
 }

@@ -224,6 +224,11 @@ When you watch a match you lose track of the score breakdown, who scored when an
   - **Live now:** each live match's summary line, viewers and peak, plus the total watching.
   - **Usage:** totals for today / 7 / 30 / 90 days, opens and matches started per day as single-series bar charts with a table view, plus sports, countries and devices.
   - **Health:** load-time buckets, app versions and latest errors.
+- **GA-style analytics** (branch `feature/analytics`), still with no IDs:
+  - **Real-time:** a Presence Durable Object holds one hibernating WebSocket per open, visible app, carrying its screen, device and country. Admin "Right now" refreshes every 5 s with active users, a 30-minute per-minute chart, and what people are doing, where they are and on what device.
+  - **Visits:** the `open` event carries the traffic source (shared result, live link, help link, home-screen app, referring site or direct) and visit flags `nv/fd/fw/fm` (first ever / today / this week / this month). The phone works these out from its last visit, giving new vs returning and daily, weekly and monthly users with no identifier.
+  - **Sessions:** `session_end` (sent via sendBeacon on hide or close) carries visible seconds, screen views and per-screen counts. A new session starts after 30 minutes away.
+  - **Admin sections:** Right now, Audience, Engagement (sessions, average time, screens per session, top screens), How people arrive, Live matches now, Matches, Sports, Where, Devices, Health.
 - **Preview deploys:** pushing a non-main branch deploys `scorecard-live-preview` and a Cloudflare Pages preview site (`.github/workflows/preview.yml`). They have separate data from production.
 
 ### 6.8 History

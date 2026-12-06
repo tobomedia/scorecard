@@ -345,6 +345,7 @@ function render() {
   if (view.after) view.after(...args);
   setWakeLock(name === 'live' && !!getLive());
   if (name !== 'watch') stopWatching();
+  if (name !== render.lastName) { countScreen(name); presenceScreen(name); render.lastName = name; }
 }
 
 /* ---------- views ---------- */
@@ -1001,8 +1002,86 @@ window.addEventListener('error', (ev) => { if (errorsSent++ < 5) track('error', 
 window.addEventListener('unhandledrejection', (ev) => { if (errorsSent++ < 5) track('error', { err: `promise: ${ev.reason?.message || ev.reason}` }); });
 window.addEventListener('load', () => {
   const nav = performance.getEntriesByType?.('navigation')?.[0];
-  setTimeout(() => track('open', { ms: Math.round(nav ? nav.domContentLoadedEventEnd : performance.now()) }), 0);
+  setTimeout(() => track('open', { ms: Math.round(nav ? nav.domContentLoadedEventEnd : performance.now()), src: trafficSource(), ...visitFlags() }), 0);
 });
+
+/* How did they arrive? Worked out from the link they opened, not from anything stored. */
+function trafficSource() {
+  const h = location.hash;
+  if (h.startsWith('#/view/')) return 'shared result';
+  if (h.startsWith('#/watch/')) return 'live link';
+  if (h.startsWith('#/help')) return 'help link';
+  if (isStandalone()) return 'home-screen app';
+  try {
+    const ref = document.referrer && new URL(document.referrer).hostname;
+    if (ref && ref !== location.hostname) return `site: ${ref.replace(/^www\./, '')}`.slice(0, 60);
+  } catch { /* no referrer */ }
+  return 'direct';
+}
+
+/* New vs returning, and daily/weekly/monthly users, without any ID: the phone remembers when it
+   last opened the app and only sends yes/no flags ("first visit today?"). */
+function visitFlags() {
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  const t = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7)); // ISO week
+  const week = `${t.getUTCFullYear()}-W${Math.ceil(((t - Date.UTC(t.getUTCFullYear(), 0, 1)) / 864e5 + 1) / 7)}`;
+  const seen = store.get('seen', null);
+  store.set('seen', { day, week, month });
+  return { nv: !seen, fd: seen?.day !== day, fw: seen?.week !== week, fm: seen?.month !== month };
+}
+
+/* Sessions: visible time, screens viewed. Sent when the app is hidden or closed.
+   A session restarts after 30 minutes away. */
+const session = { visibleSince: Date.now(), secs: 0, views: 0, screens: {}, sent: false, hiddenAt: 0 };
+function screenName(name) { return name || 'home'; }
+function countScreen(name) {
+  if (name === 'admin') return;
+  session.views += 1;
+  const k = screenName(name);
+  session.screens[k] = (session.screens[k] || 0) + 1;
+}
+function flushSession() {
+  if (session.visibleSince) { session.secs += (Date.now() - session.visibleSince) / 1000; session.visibleSince = 0; }
+  if (!LIVE_API || !statsOn() || (session.secs < 1 && !session.views)) return;
+  const body = JSON.stringify({ e: 'session_end', v: APP_VERSION, d: deviceType(), i: isStandalone(), secs: Math.round(session.secs), views: session.views, screens: session.screens, ns: !session.sent });
+  try { navigator.sendBeacon?.(`${LIVE_API}/e`, new Blob([body], { type: 'text/plain' })) || fetch(`${LIVE_API}/e`, { method: 'POST', body, keepalive: true }); } catch { /* ignore */ }
+  session.sent = true; session.secs = 0; session.views = 0; session.screens = {};
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { flushSession(); session.hiddenAt = Date.now(); presenceClose(); return; }
+  if (Date.now() - session.hiddenAt > 30 * 60000) session.sent = false; // a new session
+  session.visibleSince = Date.now();
+  presenceOpen();
+});
+window.addEventListener('pagehide', flushSession);
+
+/* Presence: while the app is open and visible it keeps one connection to the server, which counts
+   how many people are using it right now and on which screen. Closed when hidden or stats are off. */
+let presenceWs = null, presencePing = null, presenceRetry = null;
+function presenceOpen() {
+  clearTimeout(presenceRetry);
+  if (!LIVE_API || !statsOn() || document.visibilityState !== 'visible' || route()[0] === 'admin') return presenceClose();
+  if (presenceWs && presenceWs.readyState <= 1) return;
+  try {
+    const d = `${deviceType()} ${isStandalone() ? 'app' : 'browser'}`;
+    presenceWs = new WebSocket(`${LIVE_API.replace(/^http/, 'ws')}/p?s=${encodeURIComponent(screenName(route()[0]))}&d=${encodeURIComponent(d)}`);
+    presenceWs.onopen = () => { clearInterval(presencePing); presencePing = setInterval(() => { try { presenceWs.send('ping'); } catch {} }, 45000); };
+    presenceWs.onclose = () => { clearInterval(presencePing); presenceWs = null; presenceRetry = setTimeout(presenceOpen, 15000); };
+  } catch { presenceWs = null; }
+}
+function presenceClose() {
+  clearInterval(presencePing); clearTimeout(presenceRetry);
+  if (presenceWs) { presenceWs.onclose = null; try { presenceWs.close(); } catch {} }
+  presenceWs = null;
+}
+function presenceScreen(name) {
+  if (name === 'admin') return presenceClose();
+  if (!presenceWs) return presenceOpen();
+  if (presenceWs.readyState === 1) { try { presenceWs.send(JSON.stringify({ s: screenName(name) })); } catch {} }
+}
 
 /* ---------- live score sharing ----------
    Scorer: "Go live" creates a match id + secret key. Every change to the live match PUTs the
@@ -2225,13 +2304,23 @@ document.addEventListener('contextmenu', (e) => { if (e.target.closest('.app-ver
 /* ---------- admin panel (#/admin, hidden) ----------
    Reads /admin/stats from our server with the admin key (a Worker secret). Key kept on this
    phone until "Log out". Shows live matches now, usage over time, where it's used and health. */
-const admin = { days: 7, data: null, error: '', loading: false };
+const admin = { days: 7, data: null, rt: null, error: '', loading: false, timer: null };
+async function loadRealtime() {
+  const key = store.get('adminKey', '');
+  if (!key || !LIVE_API || route()[0] !== 'admin') return;
+  try {
+    const r = await fetch(`${LIVE_API}/admin/realtime`, { headers: { Authorization: `Bearer ${key}` } });
+    if (r.ok) { admin.rt = await r.json(); updateRealtime(); }
+  } catch { /* try again next tick */ }
+}
+setInterval(() => { if (route()[0] === 'admin' && document.visibilityState === 'visible') loadRealtime(); }, 5000);
 async function loadAdmin() {
   const key = store.get('adminKey', '');
   if (!key || !LIVE_API) return;
   admin.loading = true; admin.error = '';
+  loadRealtime();
   try {
-    const r = await fetch(`${LIVE_API}/admin/stats?days=${admin.days}`, { headers: { Authorization: `Bearer ${key}` } });
+    const r = await fetch(`${LIVE_API}/admin/stats?days=${Math.max(31, admin.days)}`, { headers: { Authorization: `Bearer ${key}` } });
     if (r.status === 403) { admin.error = 'That admin key isn’t right.'; store.del('adminKey'); }
     else if (r.status === 503) admin.error = 'No admin key is set on the server yet (ADMIN_KEY secret).';
     else if (!r.ok) admin.error = `Server error ${r.status}`;
@@ -2258,7 +2347,7 @@ const shortDay = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined,
 
 /* single-series column chart: thin bars (<=24px), 4px rounded tops, 2px gaps, hairline baseline,
    max value labelled, every bar has a tooltip (hover, or tap shows it) */
-function barChart(points, what) {
+function barChart(points, what, fmt = shortDay) {
   const W = 340, H = 120, top = 18, base = H - 20;
   const max = Math.max(1, ...points.map((p) => p.n));
   const slot = W / points.length;
@@ -2267,20 +2356,40 @@ function barChart(points, what) {
   const bars = points.map((p, i) => {
     const h = p.n ? Math.max(2, (p.n / max) * (base - top)) : 0;
     const x = i * slot + (slot - bw) / 2, y = base - h, r = Math.min(4, bw / 2, h);
-    const tip = `${shortDay(p.day)}: ${p.n} ${what}`;
+    const tip = `${fmt(p.day)}: ${p.n} ${what}`;
     const path = h ? `M${x},${base} V${y + r} Q${x},${y} ${x + r},${y} H${x + bw - r} Q${x + bw},${y} ${x + bw},${y + r} V${base} Z` : '';
     return `<g class="bar" data-tip="${esc(tip)}"><rect x="${i * slot}" y="${top - 10}" width="${slot}" height="${base - top + 10}" fill="transparent"/><title>${esc(tip)}</title>${path ? `<path d="${path}"/>` : ''}</g>`;
   }).join('');
   const label = max > 0 && points[maxI].n ? `<text x="${maxI * slot + slot / 2}" y="${base - ((points[maxI].n / max) * (base - top)) - 5}" text-anchor="middle" class="lbl">${points[maxI].n}</text>` : '';
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(what)} per day">
     <line x1="0" x2="${W}" y1="${base + 0.5}" y2="${base + 0.5}" class="axis"/>${bars}${label}
-    <text x="0" y="${H - 4}" class="tick">${esc(shortDay(points[0].day))}</text>
-    <text x="${W}" y="${H - 4}" text-anchor="end" class="tick">${esc(shortDay(points[points.length - 1].day))}</text>
+    <text x="0" y="${H - 4}" class="tick">${esc(fmt(points[0].day))}</text>
+    <text x="${W}" y="${H - 4}" text-anchor="end" class="tick">${esc(fmt(points[points.length - 1].day))}</text>
   </svg>`;
 }
 
+const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+const SCREEN_LABELS = { home: 'Home', new: 'New match', live: 'Scoring a match', log: 'Event log', history: 'History', match: 'Match details', settings: 'Settings', sport: 'Sport editor', view: 'Shared result', watch: 'Watching live', help: 'Help', card: 'Golf card', course: 'Course editor', squad: 'Squad editor', stats: 'Top scorers' };
+const screenLabel = (k) => SCREEN_LABELS[k] || k;
+function realtimeHtml() {
+  const r = admin.rt;
+  if (!r) return '<p class="muted">Loading real-time…</p>';
+  const rows = (list, label = (k) => k) => (list.length ? `<table class="admin-table">${list.slice(0, 8).map(([k, n]) => `<tr><td>${esc(label(k))}</td><td>${n}</td></tr>`).join('')}</table>` : '<p class="muted">Nobody right now.</p>');
+  return `
+    <div class="rt-head"><b class="rt-now">${r.active}</b><span>using the app now<br><small>updates every 5 seconds</small></span></div>
+    <p class="chart-title">Active users per minute, last 30 minutes</p>
+    ${barChart(r.perMinute.map((p) => ({ day: p.t, n: p.n })), 'active', clock)}
+    <div class="rt-grid">
+      <div><p class="chart-title">Doing</p>${rows(r.screens, screenLabel)}</div>
+      <div><p class="chart-title">Where</p>${rows(r.countries)}</div>
+    </div>
+    <p class="chart-title">Devices</p>${rows(r.devices)}`;
+}
+function updateRealtime() { const el = $('#rt'); if (el) el.innerHTML = realtimeHtml(); }
+
 function viewAdmin() {
   const head = '<div class="topbar"><button class="btn-ghost btn-small" data-go="">‹ Home</button><h2>Admin</h2></div>';
+  let d;
   if (!LIVE_API) return `${head}<p class="empty">This copy of the app has no server connected.</p>`;
   if (!store.get('adminKey', '')) {
     return `${head}
@@ -2291,30 +2400,54 @@ function viewAdmin() {
       </form>`;
   }
   if (!admin.data && !admin.loading && !admin.error) loadAdmin();
-  const d = admin.data;
+  d = admin.data;
   const ranges = [1, 7, 30, 90].map((n) => `<button class="btn-small ${n === admin.days ? 'btn-primary' : ''}" data-action="admin-days" data-n="${n}">${n === 1 ? 'Today' : `${n} days`}</button>`).join('');
   const controls = `<div class="admin-ranges">${ranges}<button class="btn-small" data-action="admin-refresh">Refresh</button><button class="btn-small btn-ghost" data-action="admin-logout">Log out</button></div>`;
   if (admin.error) return `${head}${controls}<p class="empty">${esc(admin.error)}</p>`;
   if (!d) return `${head}${controls}<p class="empty">Loading…</p>`;
+  // range rows: the report covers at least 31 days (for week/month users); filter to the chosen range
+  const rangeFrom = new Date(Date.now() - (admin.days - 1) * 864e5).toISOString().slice(0, 10);
+  const all = d.daily;
+  d = { ...d, daily: all.filter((r) => r.day >= rangeFrom), from: rangeFrom, days: admin.days };
   const ev = Object.fromEntries(sumBy(d.daily, 'event'));
+  const today = new Date().toISOString().slice(0, 10);
+  const monday = (() => { const t = new Date(); const wd = (t.getUTCDay() + 6) % 7; return new Date(Date.now() - wd * 864e5).toISOString().slice(0, 10); })();
+  const uniqSince = (from, dim) => all.filter((r) => r.metric === 'uniq' && r.dim === dim && r.day >= from).reduce((t, r) => t + r.n, 0);
+  const vis = Object.fromEntries(sumBy(d.daily, 'visitor'));
+  const eng = Object.fromEntries(sumBy(d.daily, 'engage'));
+  const avgSecs = eng.sessions ? Math.round((eng.seconds || 0) / eng.sessions) : 0;
+  const fmtDur = (x) => (x >= 60 ? `${Math.floor(x / 60)}m ${x % 60}s` : `${x}s`);
   const tile = (n, label) => `<div class="card admin-tile"><b>${n || 0}</b><span>${label}</span></div>`;
   const list = (rows, empty) => (rows.length ? `<table class="admin-table">${rows.slice(0, 12).map(([k, n]) => `<tr><td>${esc(k)}</td><td>${n}</td></tr>`).join('')}</table>` : `<p class="muted">${empty}</p>`);
   const opens = perDay(d.daily, 'event', 'open', d.from, d.days);
   const starts = perDay(d.daily, 'event', 'match_start', d.from, d.days);
   const ago = (t) => { const m = Math.round((d.now - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
   return `${head}${controls}
-    <h3>Live now</h3>
+    <h3>Right now</h3>
+    <div id="rt">${realtimeHtml()}</div>
+    <h3>Audience</h3>
+    <div class="admin-tiles">
+      ${tile(uniqSince(today, 'day'), 'users today')}${tile(uniqSince(monday, 'week'), 'users this week')}${tile(uniqSince(today.slice(0, 7) + '-01', 'month'), 'users this month')}
+      ${tile(vis.new, 'new visitors')}${tile(vis.returning, 'returning visits')}${tile(ev.open, 'app opens')}
+    </div>
+    <h3>Engagement</h3>
+    <div class="admin-tiles">
+      ${tile(eng.sessions, 'sessions')}${tile(fmtDur(avgSecs), 'avg time in app')}${tile(eng.sessions ? ((eng.views || 0) / eng.sessions).toFixed(1) : 0, 'screens per session')}
+    </div>
+    <p class="chart-title">Top screens</p>${list(sumBy(d.daily, 'screen').map(([k, n]) => [screenLabel(k), n]), 'No screen views yet.')}
+    <h3>How people arrive</h3>${list(sumBy(d.daily, 'source'), 'No data yet.')}
+    <h3>Live matches now</h3>
     ${d.live.length ? `<ul class="list">${d.live.map((l) => `<li><button class="list-item" data-go="watch/${esc(l.id)}">
       <span class="grow"><span>${esc(l.sum || 'Live match')}</span><br><span class="tag">${esc(l.sport || '')} · updated ${ago(l.updated)}</span></span>
       <span class="admin-viewers"><b>${l.viewers}</b><small>watching<br>peak ${l.peak}</small></span></button></li>`).join('')}</ul>
       <p class="tag">${d.live.reduce((t, l) => t + l.viewers, 0)} people watching right now</p>` : '<p class="muted">No live matches right now.</p>'}
-    <h3>Usage</h3>
+    <h3>Matches</h3>
     ${(() => { // longer ranges look identical until there's history: say when collection started
       const first = d.daily.reduce((m, r) => (!m || r.day < m ? r.day : m), '');
       return first && first > d.from ? `<p class="tag">Collecting since ${shortDay(first)}. Longer ranges fill in as days pass.</p>` : '';
     })()}
     <div class="admin-tiles">
-      ${tile(ev.open, 'app opens')}${tile(ev.match_start, 'matches started')}${tile(ev.match_end, 'finished')}
+      ${tile(ev.match_start, 'matches started')}${tile(ev.match_end, 'finished')}
       ${tile(ev.live_start, 'went live')}${tile((ev.share || 0) + (ev.copy_link || 0), 'shares')}${tile(ev.error, 'errors')}
     </div>
     ${d.days > 1 ? `<p class="chart-title">App opens per day</p>${barChart(opens, 'opens')}
@@ -2439,8 +2572,8 @@ const HELP = {
     { q: 'Why is a player missing from Top scorers?', a: 'Top scorers only counts scores with a shirt number, in finished matches in History. Check the match had <b>Track scorers</b> on, and add any missing numbers in the <b>Log</b>.' },
     { q: 'Can two people score the same match?', a: 'Not yet. Only the phone that tapped <b>Go live</b> can update a live match.' },
     { q: 'How do I get the latest version?', a: 'When an update is ready, a green <b>New version available</b> bar appears. Tap it. The version number is at the bottom of every screen.' },
-    { q: 'Is my data private?', a: 'Matches stay on your phone. A shared result link carries that match inside the link itself. Live matches pass through our live-score server and are deleted 30 days after the last update. There are no accounts, no cookies and no advertising trackers. The app sends a few anonymous usage counts (see below), which you can turn off.' },
-    { q: 'What does “Share anonymous usage stats” send?', a: 'Small counts to our own server: app opened (with load time), match started or finished (and the sport), went live, shared or copied a link, and error messages. It also sends the app version, phone type (iPhone, Android or computer, installed or browser) and the country, which comes from the connection. No names, teams, scores, IDs or IP addresses are kept. Turn it off in <b>Settings → Privacy</b>.' },
+    { q: 'Is my data private?', a: 'Matches stay on your phone. A shared result link carries that match inside the link itself. Live matches pass through our live-score server and are deleted 30 days after the last update. There are no accounts, no cookies and no advertising trackers. The app sends anonymous usage counts with no ID that could identify you (see below), and you can turn them off.' },
+    { q: 'What does “Share anonymous usage stats” send?', a: 'Small anonymous counts to our own server:<br>• app opened (with load time)<br>• how you arrived, e.g. a shared link or the home-screen icon<br>• whether it’s your first visit, or first today, this week or this month. Your phone works this out and sends only yes or no, with no ID.<br>• which screens you used and for how long<br>• match started or finished (and the sport), went live, shared or copied a link<br>• error messages<br>It also sends the app version, phone type and country (from the connection). While the app is open, a connection shows which screen you’re on, so we can see how many people are using it right now. No names, teams, scores, IDs or IP addresses are kept. Turn it all off in <b>Settings → Privacy</b>.' },
     { q: 'How do I see how many people are watching?', a: 'While live, the <b>LIVE</b> badge shows the number watching. Tap it to see the most so far. After the match, the match screen shows the biggest live audience.' },
   ],
 };
@@ -2835,7 +2968,11 @@ const actions = {
   'admin-days'(el) { admin.days = Number(el.dataset.n); admin.data = null; loadAdmin(); render(); },
   'admin-refresh'() { admin.data = null; loadAdmin(); render(); },
   'admin-logout'() { store.del('adminKey'); admin.data = null; admin.error = ''; render(); },
-  'toggle-stats'(el) { store.set('stats', el.checked); toast(el.checked ? 'Thanks for sharing anonymous stats' : 'Usage stats turned off'); },
+  'toggle-stats'(el) {
+    store.set('stats', el.checked);
+    if (el.checked) presenceOpen(); else presenceClose();
+    toast(el.checked ? 'Thanks for sharing anonymous stats' : 'Usage stats turned off');
+  },
   'toggle-sound'(el) {
     store.set('sound', el.checked);
     if (el.checked) { armAudio(); beep(); }

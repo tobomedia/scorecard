@@ -15,6 +15,10 @@ class_name = "LiveMatch"
 name = "STATS"
 class_name = "Stats"
 
+[[durable_objects.bindings]]
+name = "PRESENCE"
+class_name = "Presence"
+
 # Free plan only supports SQLite-backed Durable Objects
 [[migrations]]
 tag = "v1"
@@ -23,6 +27,10 @@ new_sqlite_classes = ["LiveMatch"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["Stats"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Presence"]
 
 [env.preview]
 name = "scorecard-live-preview"
@@ -36,6 +44,10 @@ class_name = "LiveMatch"
 name = "STATS"
 class_name = "Stats"
 
+[[env.preview.durable_objects.bindings]]
+name = "PRESENCE"
+class_name = "Presence"
+
 [[env.preview.migrations]]
 tag = "v1"
 new_sqlite_classes = ["LiveMatch"]
@@ -43,3 +55,7 @@ new_sqlite_classes = ["LiveMatch"]
 [[env.preview.migrations]]
 tag = "v2"
 new_sqlite_classes = ["Stats"]
+
+[[env.preview.migrations]]
+tag = "v3"
+new_sqlite_classes = ["Presence"]
