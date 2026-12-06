@@ -2309,6 +2309,10 @@ function viewAdmin() {
       <span class="admin-viewers"><b>${l.viewers}</b><small>watching<br>peak ${l.peak}</small></span></button></li>`).join('')}</ul>
       <p class="tag">${d.live.reduce((t, l) => t + l.viewers, 0)} people watching right now</p>` : '<p class="muted">No live matches right now.</p>'}
     <h3>Usage</h3>
+    ${(() => { // longer ranges look identical until there's history: say when collection started
+      const first = d.daily.reduce((m, r) => (!m || r.day < m ? r.day : m), '');
+      return first && first > d.from ? `<p class="tag">Collecting since ${shortDay(first)}. Longer ranges fill in as days pass.</p>` : '';
+    })()}
     <div class="admin-tiles">
       ${tile(ev.open, 'app opens')}${tile(ev.match_start, 'matches started')}${tile(ev.match_end, 'finished')}
       ${tile(ev.live_start, 'went live')}${tile((ev.share || 0) + (ev.copy_link || 0), 'shares')}${tile(ev.error, 'errors')}
